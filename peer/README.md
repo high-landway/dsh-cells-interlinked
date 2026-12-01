@@ -64,10 +64,18 @@ Both modes serve a console page, so the operator can see the conversation
 instead of a black box:
 
 ```
-http://127.0.0.1:8099/        the conversation: hub → peer, peer → hub
+hub → this peer (notify) · from main agent (session-abc) · d-9c1e77ab3d · 22:31:04
+this peer → hub · gpt-coder · d-9c1e77ab3d · 22:31:38
+```
+
+```
+http://127.0.0.1:8099/        the conversation, with sender on every row
 http://127.0.0.1:8099/state   the same as JSON for scripting
 http://127.0.0.1:8099/health  counters (callback mode)
 ```
+
+Each row names the direction and the sender, so a page never leaves you guessing
+whose message it is. Notifications are amber, dispatches blue, local notes grey.
 
 In inbox mode the page is the *only* local surface — nothing accepts pushed work:
 

@@ -874,6 +874,80 @@ test('a silent peer is marked stale, a failure is remembered, and the entry can 
   }
 })
 
+test('a peer that accepts with 202 has not answered yet', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-202-1')
+  fixture.register(agent)
+  const peer = await startPeer(() => ({ status: 202, body: '{"accepted":true}' }))
+  const dispose = apply(fixture.ctx, {})
+  try {
+    assert.ok(await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true))
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'acceptor', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch` }),
+    })
+
+    const sent = await fixture.tools.get('cells_dispatch').execute({ target: 'acceptor', prompt: 'do it', waitSeconds: 0 }, { agent })
+    assert.equal(sent.dispatches[0].status, 'sent', 'a 202 is an acceptance, not an answer')
+    assert.equal(sent.dispatches[0].answer, null)
+
+    const answered = await (await fetch(`${base}/api/v1/dispatches/${sent.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ answer: 'the real answer' }),
+    })).json()
+    assert.equal(answered.duplicate, undefined, 'the later answer is not a duplicate')
+    assert.equal(answered.dispatch.status, 'answered')
+    assert.equal(answered.dispatch.answer, 'the real answer')
+
+    // A notification accepted with 202 settles as noted when the ack arrives.
+    const notified = await fixture.tools.get('cells_notify').execute({ target: 'acceptor', text: 'fyi', waitSeconds: 0 }, { agent })
+    assert.equal(notified.dispatches[0].status, 'sent')
+    const noted = await (await fetch(`${base}/api/v1/dispatches/${notified.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'noted' }),
+    })).json()
+    assert.equal(noted.dispatch.status, 'noted')
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
+test('a peer that answers inline with 200 needs no second round trip', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-inline-1')
+  fixture.register(agent)
+  const peer = await startPeer(() => ({ status: 200, body: JSON.stringify({ answer: 'inline answer' }) }))
+  const dispose = apply(fixture.ctx, {})
+  try {
+    assert.ok(await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true))
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'inline', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch` }),
+    })
+    const sent = await fixture.tools.get('cells_dispatch').execute({ target: 'inline', prompt: 'do it', waitSeconds: 0 }, { agent })
+    assert.equal(sent.dispatches[0].status, 'answered')
+    assert.equal(sent.dispatches[0].answer, 'inline answer')
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
 test('a loopback bind serves localhost only and advertises nothing', async () => {
   prepareHome()
   const { apply } = await import('../index.js')

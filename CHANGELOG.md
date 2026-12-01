@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] — 2026-12-01
+
+The console says who is speaking, and an acceptance is no longer mistaken for an answer.
+
+### Added
+
+- **Console entries name their sender.** Each row reads
+  `hub → this peer (notify) · from main agent (session-abc) · d-… · 22:31:04`,
+  so a page can never be mistaken about whose message it shows. Notifications get
+  their own colour, separate from dispatches and from local notes.
+
+### Fixed
+
+- **A `202` acceptance was treated as the answer.** The bridge replies
+  `202 {"accepted": true}` when it takes a task, and the hub counted any `2xx`
+  with a body as a synchronous answer — so every callback dispatch settled
+  immediately with `{"accepted":true}` and the real reply was then discarded as a
+  duplicate. Now only a `200` with content counts as an inline answer; `202` means
+  "accepted, will answer later", and a notification settles as `noted`.
+  Found by running the new console against the real bridge; both test suites had
+  used an empty `202` body and so missed it.
+
 ## [1.10.0] — 2026-12-01
 
 A dead peer stops looking alive.

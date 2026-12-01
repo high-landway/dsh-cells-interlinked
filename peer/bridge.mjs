@@ -241,16 +241,45 @@ export async function createBridge(options) {
    * @param {'hub'|'peer'|'note'} role - who said it.
    * @param {string} text - the text.
    * @param {string} [id] - dispatch identifier.
+   * @param {{ from?: object | null, kind?: string | null }} [extra] - sender and kind.
    */
-  function pushEntry(role, text, id) {
-    entries.push({ at: Date.now(), role, text: String(text ?? ''), id: id ?? null })
+  function pushEntry(role, text, id, extra = {}) {
+    entries.push({
+      at: Date.now(),
+      role,
+      text: String(text ?? ''),
+      id: id ?? null,
+      from: extra.from ?? null,
+      kind: extra.kind ?? null,
+    })
     if (entries.length > 200) entries.splice(0, entries.length - 200)
     if (!options.quiet) process.stderr.write(`[bridge ${options.name}] ${role === 'hub' ? '<<' : '>>'} ${String(text ?? '').slice(0, 200)}\n`)
   }
 
+  /**
+   * The "who said it" label for one console entry, so a page with several senders
+   * never has to guess whose message it is looking at.
+   * @param {object} entry - console entry.
+   * @returns {string} the label.
+   */
+  function entryLabel(entry) {
+    if (entry.role === 'note') return 'local note'
+    if (entry.role === 'peer') return `this peer → hub · ${options.name}`
+    const sender = entry.from ?? {}
+    const name = typeof sender.name === 'string' && sender.name.length > 0 ? sender.name : 'hub'
+    const session = typeof sender.session === 'string' && sender.session.length > 0 ? ` (${sender.session.slice(0, 16)})` : ''
+    const kind = entry.kind === 'notify' ? ' (notify)' : ''
+    return `hub → this peer${kind} · from ${name}${session}`
+  }
+
   /** @returns {object} the console state document. */
   function consoleState() {
-    return { peer: options.name, mode: options.inbox ? 'inbox' : 'callback', stats, entries }
+    return {
+      peer: options.name,
+      mode: options.inbox ? 'inbox' : 'callback',
+      stats,
+      entries: entries.map(entry => ({ ...entry, label: entryLabel(entry) })),
+    }
   }
 
   /** @returns {string} a self-contained console page. */
@@ -267,7 +296,9 @@ export async function createBridge(options) {
   main { padding: 16px 20px 40px; display: grid; gap: 10px; max-width: 900px }
   .row { border: 1px solid #23262e; border-radius: 10px; padding: 10px 12px; background: #151821 }
   .row.hub { border-color: #3b82f6 }
+  .row.notify { border-color: #f59e0b; background: #1c1a14 }
   .row.peer { border-color: #22d3ee }
+  .row.note { border-color: #4b5563; background: #14161c }
   .who { font-size: 12px; color: #8b93a7; margin-bottom: 4px }
   .text { white-space: pre-wrap; word-break: break-word }
   .empty { color: #8b93a7 }
@@ -287,8 +318,8 @@ export async function createBridge(options) {
       stat.textContent = state.stats.answered + ' answered · ' + state.stats.notified + ' notified · ' + state.stats.failed + ' failed · ' + state.stats.inflight + ' running'
       if (state.entries.length === 0) { log.innerHTML = '<div class="empty">waiting for the hub…</div>'; return }
       log.innerHTML = state.entries.map(entry =>
-        '<div class="row ' + (entry.role === 'hub' ? 'hub' : 'peer') + '">' +
-        '<div class="who">' + (entry.role === 'hub' ? 'hub → this peer' : 'this peer → hub') +
+        '<div class="row ' + (entry.role === 'hub' ? (entry.kind === 'notify' ? 'notify' : 'hub') : entry.role) + '">' +
+        '<div class="who">' + escape(entry.label ?? '') +
         (entry.id ? ' · ' + escape(entry.id) : '') + ' · ' + new Date(entry.at).toLocaleTimeString() + '</div>' +
         '<div class="text">' + escape(entry.text) + '</div></div>').join('')
     } catch { stat.textContent = 'hub unreachable?' }
@@ -519,7 +550,9 @@ export async function createBridge(options) {
 
   async function processDispatch(dispatch) {
     const prompt = String(dispatch.prompt ?? '').slice(0, options.maxPromptChars)
-    pushEntry('hub', prompt, dispatch.dispatchId)
+    const sender = dispatch.from ?? null
+    const kind = dispatch.kind === 'notify' ? 'notify' : 'dispatch'
+    pushEntry('hub', prompt, dispatch.dispatchId, { from: sender, kind })
     const progressUrl = typeof dispatch.progressUrl === 'string'
       ? dispatch.progressUrl
       : String(dispatch.replyUrl ?? '').replace(/\/result$/, '/progress')
@@ -555,6 +588,7 @@ export async function createBridge(options) {
         }
         stats.notified += 1
         await reply('noted', replyText)
+        pushEntry('peer', typeof replyText === 'string' && replyText.length > 0 ? replyText : 'noted (no model call)', dispatch.dispatchId, { kind })
         log(`noted ${dispatch.dispatchId}`)
         return
       }
@@ -564,14 +598,14 @@ export async function createBridge(options) {
       const text = await answer(prompt, dispatch)
       const produced = workspace === undefined ? [] : await uploadOutbox(workspace.outbox, dispatch.dispatchId)
       stats.answered += 1
-      pushEntry('peer', produced.length > 0 ? `${text}\n\n[${produced.length} file(s) sent back]` : text, dispatch.dispatchId)
+      pushEntry('peer', produced.length > 0 ? `${text}\n\n[${produced.length} file(s) sent back]` : text, dispatch.dispatchId, { kind })
       await reply('answered', text, null, produced)
       log(`answered ${dispatch.dispatchId} (${text.length} chars, ${produced.length} file(s))`)
     } catch (error) {
       const produced = workspace === undefined ? [] : await uploadOutbox(workspace.outbox, dispatch.dispatchId).catch(() => [])
       stats.failed += 1
       const message = error instanceof Error ? error.message : String(error)
-      pushEntry('peer', `failed: ${message}`, dispatch.dispatchId)
+      pushEntry('peer', `failed: ${message}`, dispatch.dispatchId, { kind })
       log(`failed ${dispatch.dispatchId}: ${message}`)
       await reply('failed', `bridge failed: ${message}`, message.slice(0, 300), produced)
     }

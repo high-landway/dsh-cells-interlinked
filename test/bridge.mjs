@@ -111,7 +111,7 @@ function dispatchPayload(hubUrl, { id, prompt }) {
     type: 'dsh-cells-interlinked-dispatch',
     v: 1,
     dispatchId: id,
-    from: { name: 'main agent', remote: false },
+    from: { name: 'main agent', session: 'session-test', remote: false },
     prompt,
     replyUrl: `${hubUrl}/api/v1/dispatches/${id}/result`,
     progressUrl: `${hubUrl}/api/v1/dispatches/${id}/progress`,
@@ -254,9 +254,14 @@ test('a notification is shown and acknowledged without spending a model call', a
 
     const state = await (await fetch(`http://127.0.0.1:${bridge.port}/state`)).json()
     assert.equal(state.stats.notified, 1)
-    assert.equal(state.entries.length, 1)
+    assert.equal(state.entries.length, 2, 'the notification and its acknowledgement are both shown')
     assert.equal(state.entries[0].role, 'hub')
+    assert.equal(state.entries[0].kind, 'notify')
     assert.equal(state.entries[0].text, 'heads up: main is running the test suite')
+    assert.equal(state.entries[0].label, 'hub → this peer (notify) · from main agent (session-test)')
+    assert.equal(state.entries[1].role, 'peer')
+    assert.equal(state.entries[1].label, 'this peer → hub · notify-peer')
+    assert.equal(state.entries[1].text, 'noted (no model call)')
     assert.equal(bridge.stats().answered, 0)
   } finally {
     await bridge.close()
@@ -325,7 +330,7 @@ test('inbox mode pulls messages without any inbound port, and shows them in a lo
   hub.state.inbox.push({
     id: 'm-1',
     prompt: 'hello inbox mode',
-    from: { name: 'main agent' },
+    from: { name: 'main agent', session: 'session-test' },
     status: 'queued',
   })
   const bridge = await createBridge({
@@ -358,6 +363,7 @@ test('inbox mode pulls messages without any inbound port, and shows them in a lo
     assert.ok(consoleState.entries.length >= 2, 'the exchange is visible locally')
     assert.equal(consoleState.entries[0].role, 'hub')
     assert.equal(consoleState.entries[0].text, 'hello inbox mode')
+    assert.match(consoleState.entries[0].label, /from main agent \(session-test\)/, 'the page says which sender spoke')
     assert.equal(consoleState.entries[1].role, 'peer')
     assert.equal(consoleState.entries[1].text, 'MODULE:hello inbox mode')
 
