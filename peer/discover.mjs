@@ -5,19 +5,29 @@
  * Zero dependencies, Node 18+. Run it on any machine that shares the LAN with a
  * hub host:
  *
- *   node discover.mjs                     # listen + probe for 3 seconds
- *   node discover.mjs --seconds 6 --json  # machine-readable output
+ *   node discover.mjs                          # listen + probe for 3 seconds
+ *   node discover.mjs --seconds 6 --json       # machine-readable output
  *   node discover.mjs --url http://192.168.1.5:45871
+ *   node discover.mjs --probe 192.168.1.5      # unicast probe to one address
+ *   node discover.mjs --scan 26.1.2.0/24       # unicast probe across a subnet
  *
  * A hub broadcasts a JSON beacon every couple of seconds and answers the probe
  * text below, so listening alone usually finds it; the probes make discovery
  * immediate and cover networks that drop unsolicited broadcast traffic.
+ *
+ * `--probe` and `--scan` exist for virtual LANs (Radmin, some VPNs) where the
+ * adapter carries unicast packets but not broadcast: they send the same probe
+ * straight at each address, which the hub answers regardless of broadcast.
  */
 
 import { createSocket } from 'node:dgram'
 import { networkInterfaces } from 'node:os'
+import { pathToFileURL } from 'node:url'
 
 const PROBE_TEXT = 'DSH_CELLS_INTERLINKED_DISCOVER'
+
+/** Most addresses one `--scan` may expand to. */
+const SCAN_HOST_LIMIT = 1024
 
 /**
  * Parse `--flag value` and `--switch` arguments.
@@ -98,6 +108,108 @@ function rank(address) {
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return 2
   if (parts[0] === 169 && parts[1] === 254) return 9
   return 5
+}
+
+/**
+ * Expand an IPv4 address or CIDR block into host addresses.
+ * @param {string} text - `a.b.c.d` or `a.b.c.d/n`.
+ * @param {{ maxHosts?: number }} [options] - expansion limit.
+ * @returns {string[]} host addresses, network and broadcast excluded for /0–/30.
+ */
+export function parseCidr(text, { maxHosts = SCAN_HOST_LIMIT } = {}) {
+  const raw = String(text ?? '').trim()
+  const [address, bits] = raw.split('/')
+  const parts = String(address ?? '').split('.').map(Number)
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+    throw new Error(`not an IPv4 address: ${raw}`)
+  }
+  const prefix = bits === undefined || bits === '' ? 32 : Number(bits)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) throw new Error(`not an IPv4 prefix: ${raw}`)
+  const base = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+  const network = (base & mask) >>> 0
+  const size = 2 ** (32 - prefix)
+  const hosts = []
+  if (prefix >= 31) {
+    // /31 and /32 have no reserved network or broadcast address.
+    for (let index = 0; index < Math.min(size, maxHosts); index++) hosts.push(intToIp(network + index))
+    return hosts
+  }
+  const usable = size - 2
+  if (usable > maxHosts) {
+    throw new Error(`refusing to scan ${raw}: ${usable} hosts (limit ${maxHosts}); try a /24 or smaller`)
+  }
+  for (let index = 1; index <= usable; index++) hosts.push(intToIp(network + index))
+  return hosts
+}
+
+/**
+ * Probe a list of addresses directly, one unicast datagram each. This is the
+ * path that works on virtual LANs which do not forward broadcast.
+ * @param {{ hosts: string[], port?: number, timeoutMs?: number }} input - targets.
+ * @returns {Promise<object[]>} discovered beacons, most recent first.
+ */
+export function probeTargets({ hosts, port = 45872, timeoutMs = 2000 }) {
+  return new Promise((resolve, reject) => {
+    const found = new Map()
+    const socket = createSocket({ type: 'udp4' })
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        socket.close()
+      } catch {
+        // Already closed.
+      }
+      resolve([...found.values()].sort((left, right) => (right.seenAt ?? 0) - (left.seenAt ?? 0)))
+    }
+    const timer = setTimeout(finish, Math.max(200, timeoutMs))
+    socket.on('error', error => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        socket.close()
+      } catch {
+        // Already closed.
+      }
+      reject(error)
+    })
+    socket.on('message', (buffer, remote) => {
+      const text = buffer.toString('utf8', 0, 65536).trim()
+      if (text.length === 0 || text[0] !== '{') return
+      try {
+        const beacon = JSON.parse(text)
+        if (beacon?.type !== 'dsh-cells-interlinked') return
+        const ip = remote.address !== undefined && remote.address.length > 0 ? remote.address : beacon.ip
+        const httpPort = Number(beacon.httpPort)
+        const base = Number.isFinite(httpPort) && httpPort > 0 ? `http://${ip}:${httpPort}` : undefined
+        const key = String(beacon.instanceId ?? ip)
+        if (found.has(key)) return
+        found.set(key, {
+          ...beacon,
+          ip,
+          httpPort: Number.isFinite(httpPort) ? httpPort : beacon.httpPort,
+          seenAt: Date.now(),
+          ...(base === undefined ? {} : { mcpUrl: `${base}/mcp`, apiUrl: `${base}/api/v1`, wellKnown: `${base}/.well-known/dsh-cells-interlinked` }),
+        })
+      } catch {
+        // Not a beacon.
+      }
+    })
+    socket.bind(0, () => {
+      const probe = Buffer.from(PROBE_TEXT, 'utf8')
+      const send = () => {
+        for (const host of hosts) socket.send(probe, port, host, () => {})
+      }
+      send()
+      // One retry: the first datagram can be dropped while a hub socket warms up.
+      const retry = setTimeout(send, Math.min(700, Math.max(200, Math.round(timeoutMs / 3))))
+      retry.unref?.()
+    })
+  })
 }
 
 /**
@@ -237,10 +349,11 @@ function printHub(hub, index, discoveryPort) {
   if (hub.v === undefined) console.log(`\n   (answered directly; beacons use udp/${discoveryPort})`)
 }
 
-async function main() {
+export async function main() {
   const options = parseArgs(process.argv.slice(2))
   const port = Number(options.port ?? 45872)
   const seconds = Number(options.seconds ?? 3)
+  const timeoutMs = Number(options.timeout ?? 2000)
 
   if (typeof options.url === 'string') {
     const descriptor = await describeUrl(options.url)
@@ -249,6 +362,34 @@ async function main() {
       return
     }
     printHub({ ...descriptor, mcpUrl: descriptor.endpoints?.mcp, apiUrl: descriptor.endpoints?.api, wellKnown: descriptor.endpoints?.wellKnown, tools: (descriptor.tools ?? []).map(tool => tool.name) }, 1, descriptor.endpoints?.discoveryPort ?? port)
+    return
+  }
+
+  // --probe / --scan: unicast only, for virtual LANs that drop broadcast.
+  const targeted = typeof options.probe === 'string' || typeof options.scan === 'string'
+  if (targeted) {
+    const hosts = []
+    if (typeof options.probe === 'string') hosts.push(...parseCidr(options.probe))
+    if (typeof options.scan === 'string') {
+      for (const part of options.scan.split(',').map(item => item.trim()).filter(Boolean)) hosts.push(...parseCidr(part))
+    }
+    const unique = [...new Set(hosts)]
+    if (unique.length === 0) throw new Error('nothing to probe; pass --probe <ip> or --scan <cidr>')
+    if (options.quiet !== true) console.error(`probing ${unique.length} address(es) on udp/${Number.isFinite(port) ? port : 45872} …`)
+    const hubs = await probeTargets({ hosts: unique, port: Number.isFinite(port) ? port : 45872, timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : 2000 })
+    if (options.json === true) {
+      console.log(JSON.stringify(hubs, null, 2))
+      return
+    }
+    if (hubs.length === 0) {
+      console.log(`No hub answered a unicast probe on ${unique.length} address(es), udp/${port}, within ${timeoutMs}ms.`)
+      console.log('Check that the hub host is running, the address is the one this machine can route to,')
+      console.log('and inbound UDP on the discovery port is allowed there.')
+      console.log('If TCP works but UDP is filtered, skip discovery: --url http://<host>:45871')
+      return
+    }
+    console.log(`Found ${hubs.length} hub(s) by unicast probe.`)
+    hubs.forEach((hub, index) => printHub(hub, index + 1, port))
     return
   }
 
@@ -262,13 +403,18 @@ async function main() {
     console.log('Check that the hub host is running, both machines are on the same subnet,')
     console.log('and the hub host allows inbound UDP on the discovery port (Windows Firewall).')
     console.log('If you know the address, fetch it directly: --url http://<host>:45871')
+    console.log('On a VPN or virtual LAN that drops broadcast, probe directly instead:')
+    console.log('  --probe <host-ip>     or     --scan <cidr>')
     return
   }
   console.log(`Found ${hubs.length} hub(s).`)
   hubs.forEach((hub, index) => printHub(hub, index + 1, port))
 }
 
-main().catch(error => {
-  console.error(error instanceof Error ? error.message : String(error))
-  process.exitCode = 1
-})
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
+if (isMain) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exitCode = 1
+  })
+}

@@ -18,6 +18,21 @@ node discover.mjs --seconds 6 --json
 node discover.mjs --url http://192.168.1.5:45871
 ```
 
+### On a VPN or virtual LAN (Radmin, Tailscale, Hamachi…)
+
+Those adapters often carry unicast but drop broadcast, so listening finds nothing
+even though the machines can ping each other. Probe the addresses directly:
+
+```bash
+node discover.mjs --probe 26.1.2.5          # one address
+node discover.mjs --scan 26.1.2.0/24        # a whole subnet, unicast per host
+node discover.mjs --scan 26.1.2.0/24,26.9.0.0/24 --timeout 3000 --json
+```
+
+Each address gets the same probe datagram the broadcast mode sends; the hub
+answers it regardless of broadcast. Up to 1 024 hosts per block are accepted —
+use a `/24` or smaller rather than scanning a `/16`.
+
 ## Be answerable from behind a NAT: inbox mode
 
 A bridge that listens for callbacks needs a reachable port. When the peer machine

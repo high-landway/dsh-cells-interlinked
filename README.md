@@ -79,7 +79,11 @@ node peer/discover.mjs                 # 监听 3 秒 + 主动探测
 node peer/discover.mjs --seconds 6     # 扫久一点
 node peer/discover.mjs --json          # 机器可读
 node peer/discover.mjs --url http://192.168.1.5:45871   # 已知地址时直接取描述
+node peer/discover.mjs --probe 26.1.2.5                 # 单播探测一个地址（VPN/虚拟局域网）
+node peer/discover.mjs --scan 26.1.2.0/24               # 单播扫一个网段
 ```
+
+> Radmin、Tailscale 这类虚拟网卡常常只转发单播、丢弃广播，所以"监听"可能什么都扫不到——用 `--probe` / `--scan` 直接朝地址发探测即可，枢纽本来就会应答单播探测。
 
 它会按实例去重（同一台机器多网卡只报一次）、优先私有网段，并打印可直接粘贴的配置：
 

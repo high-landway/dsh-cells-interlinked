@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] — 2026-12-01
+
+Discovery works on virtual LANs that do not forward broadcast.
+
+### Added
+
+- **`discover.mjs --probe <ip>` and `--scan <cidr>`.** Both send the same probe
+  datagram the broadcast mode uses, but straight at each address — which a hub
+  answers regardless of broadcast. `--scan` accepts comma-separated blocks up to
+  1 024 hosts each, and `--timeout` sets the collection window. This is what makes
+  Radmin/Tailscale-style adapters discoverable: they carry unicast but often drop
+  broadcast, so listening alone finds nothing.
+- `parseCidr` and `probeTargets` are exported and covered by `test/discover.mjs`
+  (CIDR expansion, refusal of an oversized block, a real unicast round trip, and
+  an empty result instead of a hang).
+
+### Changed
+
+- The empty-result message now points at `--probe` / `--scan` as well as `--url`.
+
 ## [1.7.0] — 2026-12-01
 
 Every returned file is attributed to a peer, and nothing is overwritten silently.
