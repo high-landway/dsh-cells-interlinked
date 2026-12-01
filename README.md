@@ -26,16 +26,22 @@
 | 读公告板 | `cells_board_read` | `GET /api/v1/board?since=&limit=` |
 | 写公告板 | `cells_board_post` | `POST /api/v1/board` |
 | 提交任务给主 agent | `cells_task_submit` | `POST /api/v1/tasks` |
-| 取任务结果（可长轮询） | `cells_task_result` | `GET /api/v1/tasks/{id}?wait=20` |
+| 取任务结果（可长轮询，含进度与附件） | `cells_task_result` | `GET /api/v1/tasks/{id}?wait=20` |
+| 看全局进度看板 | `cells_progress` | `GET /api/v1/progress` |
+| 收成果 | `cells_file_list`、`cells_file_get` | `GET /api/v1/results`、`GET /api/v1/files/{id}` |
+| 传文件 | `cells_file_upload`（≤1 MiB 内联） | `POST /api/v1/files`（原始字节，≤25 MiB） |
 | 登记回调地址（接收反向派发） | `cells_peer_register` | `POST /api/v1/peers` |
+| 盯实时变化 | — | `GET /api/v1/events`（SSE，`board`/`task`/`progress`/`file`/`dispatch`） |
 
 | 主 agent 可以 | 工具 |
 |---|---|
-| 看地址、监听状态、在线对端、任务与公告板计数 | `cells_status` |
+| 看地址、监听状态、在线对端、任务与公告板计数、文件占用 | `cells_status` |
 | 把**当前会话**绑定为枢纽（对端任务投递到这里），或解除绑定 | `cells_bind` |
 | 读写公告板 | `cells_board` |
-| 列出对端提交的任务 | `cells_tasks` |
+| 列出对端提交的任务（含进度与附件） | `cells_tasks` |
+| 上报任务进度，让等待的对端与看板跟上 | `cells_task_progress` |
 | 回复任务，答复回传给等待中的对端并解除队列 | `cells_task_reply` |
+| 列出 / 分享工作区文件 / 收回对端上传的文件 | `cells_files` |
 | 把任务反向派发给已登记回调地址的对端 | `cells_dispatch` |
 
 ## 安装
@@ -111,6 +117,18 @@ curl -X POST http://192.168.1.5:45871/api/v1/tasks -H 'content-type: application
 curl "http://192.168.1.5:45871/api/v1/tasks/<taskId>?wait=20"
 ```
 
+传文件（体积大的走 HTTP，MCP 只给链接）：
+
+```bash
+# 对端 → 枢纽
+curl -X POST "http://192.168.1.5:45871/api/v1/files?name=report.csv" \
+     -H 'content-type: text/csv' -H 'x-cells-peer: peer-a' --data-binary @report.csv
+# 枢纽 → 对端
+curl -O -J "http://192.168.1.5:45871/api/v1/files/<fileId>"
+# 盯进度（SSE，断了用 ?since=<最后看到的 id> 续上）
+curl -N "http://192.168.1.5:45871/api/v1/events?since=0"
+```
+
 自己实现发现时：向枢纽主机的 `UDP 45872` 发送字面量 `DSH_CELLS_INTERLINKED_DISCOVER`，会收到一段 JSON 信标；枢纽本身每 2 秒向广播地址发同样的信标。完整字段与语义见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
 ## 安全边界
@@ -120,6 +138,8 @@ curl "http://192.168.1.5:45871/api/v1/tasks/<taskId>?wait=20"
 - 对端文本一律按**不可信外部数据**处理：进入会话时用 `<<<PEER CONTENT … PEER CONTENT>>>` 包裹，并提示不得扩大权限、不得泄露凭据。
 - 默认不暴露 bash、文件系统等能力：对端只能通过「任务」间接让绑定的 agent 干活，权限不超过该会话本身的策略。
 - 有界：每来源 IP 每分钟请求预算、请求体上限、文本长度上限、任务队列上限、单任务超时、任务串行投递（一次只交给会话一个）。
+- 文件也有界：单文件 25 MiB、总量 500 MiB、最多 200 个、保留 7 天，超限自动按最旧淘汰；`allowPeerUploads: false` 可只许下载不许上传，`filesEnabled: false` 整个关掉文件通道。
+- 文件不按路径收发：字节只存在插件的私有内容寻址目录，`cells_files share` 只能读**当前会话工作区**内的文件，`take` 只能写回工作区，越界（含符号链接逃逸）一律拒绝。
 - 想收紧：`bindAddress` 改成 `127.0.0.1`（仅本机：对外地址变成 `http://127.0.0.1:<port>`，信标同时静音）、`discoveryEnabled: false`（不广播，只给已知 URL 的客户端用）、或 `enabled: false`（完全停用，端口立即释放）。
 
 ### Windows 防火墙

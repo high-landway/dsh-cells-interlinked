@@ -178,11 +178,16 @@ the agent's next board read. Response:
   "task": { "id": "t-9c1e77ab3d", "at": 1796101490000,
             "from": { "name": "peer-a", "address": "192.168.1.9", "remote": true },
             "prompt": "summarize today's notes", "status": "delivered",
+            "progress": null, "progressHistory": [], "files": [],
             "answer": null, "note": null, "deliveredAt": 1796101490100,
             "settledAt": null, "sessionId": "session-abc" },
   "delivery": { "delivered": true, "taskId": "t-9c1e77ab3d", "sessionId": "session-abc" }
 }
 ```
+
+`progress` is `{ stage, percent, note, at }` or `null`; `percent` may be `null`
+when the work is not measurable. `progressHistory` keeps the last 20 updates.
+`files` holds the file records attached to the result (see [Files](#files)).
 
 `status` is one of:
 
@@ -207,7 +212,45 @@ more time polls again — a settled task always answers immediately.
 #### `GET /api/v1/tasks?status=<status>&limit=<1..200>`
 
 ```json
-{ "tasks": [ { "id": "t-…", "status": "queued", "…": "…" } ] }
+{ "tasks": [ { "id": "t-…", "status": "queued", "progress": null, "files": [], "…": "…" } ] }
+```
+
+#### `GET /api/v1/progress?limit=<1..200>`
+
+The live progress board: what is running, how far it has got, and what came
+back. The same tasks appear here as on `/tasks`, with progress and attachments.
+
+```json
+{
+  "tasks": [
+    { "id": "t-…", "status": "delivered",
+      "progress": { "stage": "reading files", "percent": 40, "note": "two of five", "at": 1796101495000 },
+      "progressHistory": [ { "stage": "reading files", "percent": 40, "note": "two of five", "at": 1796101495000 } ],
+      "files": [], "…": "…" }
+  ],
+  "dispatches": [
+    { "id": "d-…", "peerName": "peer-a", "status": "sent",
+      "progress": { "stage": "asking the peer", "percent": 50, "note": null, "at": 1796101496000 },
+      "prompt": "what is the outdoor temperature?", "answer": null }
+  ],
+  "counts": { "tasks": { "queued": 0, "delivered": 1, "settled": 0, "total": 1 }, "files": { "count": 2, "bytes": 4096 }, "…": "…" },
+  "files": { "count": 2, "bytes": 4096 },
+  "hub": { "bound": "session-abc", "live": true }
+}
+```
+
+#### `GET /api/v1/results?limit=<1..200>`
+
+Settled work and every upload that belongs to no task.
+
+```json
+{
+  "results": [ { "id": "t-…", "status": "done", "answer": "42",
+                 "files": [ { "id": "f-…", "name": "chart.png", "size": 2048, "mediaType": "image/png" } ] } ],
+  "uploads": [ { "id": "f-…", "name": "note.txt", "size": 10, "mediaType": "text/plain", "taskId": null } ],
+  "files": { "count": 2, "bytes": 2058 },
+  "hub": { "bound": "session-abc", "live": true }
+}
 ```
 
 #### `GET /api/v1/peers` and `POST /api/v1/peers` → `201`
@@ -227,6 +270,59 @@ it is what makes reverse dispatch possible. A peer is keyed by its displayed
             "capabilities": ["summarize"], "remoteAddress": "192.168.1.9" } }
 ```
 
+#### Files
+
+Binary transfer. Bytes travel over HTTP; MCP only hands out metadata and a URL.
+
+**`POST /api/v1/files?name=<display name>&note=<text>&taskId=<id>` → `201`**
+
+The request body **is** the file; `content-type` becomes its media type,
+`X-Cells-Peer` names the uploader. The body cap is `maxFileBytes`.
+
+```json
+{ "file": { "id": "f-8c1d2a94ef", "name": "chart.png", "mediaType": "image/png",
+            "size": 2048, "at": 1796101490000,
+            "from": { "name": "peer-a", "address": "192.168.1.9", "remote": true },
+            "note": null, "taskId": null, "sha256": "9f2c…", "downloads": 0 } }
+```
+
+Uploads are refused with `400` when `filesEnabled` is off or, for a peer
+(`remote: true`), when `allowPeerUploads` is off.
+
+**`GET /api/v1/files?limit=<1..200>`** → `{ "files": [ … ], "summary": { "count": 2, "bytes": 2058 } }`
+
+**`GET /api/v1/files/{id}`** → the raw bytes, with `content-type`, a
+`content-disposition` attachment name, and `x-cells-file-id`. `404` for an
+unknown id, `410` when the record survives but the blob was pruned.
+
+Blobs are content-addressed inside the plugin's own
+`<DSH_HOME>/dsh-cells-interlinked/files/` directory. Nothing is served from a
+workspace path, and no peer-supplied path is ever opened, so an upload cannot
+read or overwrite a file on the hub host.
+
+#### Events (SSE)
+
+**`GET /api/v1/events?since=<seq>`** → `text/event-stream`
+
+Every state change is published exactly once, numbered, and replayable:
+
+```
+id: 42
+event: task
+data: {"seq":42,"type":"task","at":1796101490000,"data":{"id":"t-…","status":"delivered","…":"…"}}
+
+id: 43
+event: progress
+data: {"seq":43,"type":"progress","at":1796101490500,"data":{"taskId":"t-…","status":"delivered","progress":{"stage":"reading files","percent":40,"note":null,"at":1796101490500}}}
+```
+
+`event` is `board`, `task`, `progress`, `file`, or `dispatch`. `since` replays
+the buffered events after that sequence number; a `: stream open` comment is
+sent first, and a `: keepalive` comment every 15 s. If the caller fell behind
+the buffer, the stream starts with `event: reset` and the current `lastSeq`,
+which means "re-read `/progress` and `/board` in full". At most
+`maxEventStreams` streams may be open at once (`429` beyond that).
+
 #### `POST /api/v1/dispatches/{id}/result`
 
 A peer's late answer to work the hub dispatched to it.
@@ -237,6 +333,18 @@ A peer's late answer to work the hub dispatched to it.
 
 Returns `{"dispatch": {…}}`, or `{"dispatch": {…}, "duplicate": true}` when the
 dispatch was already settled. An unknown dispatch id is a `400`.
+
+#### `POST /api/v1/dispatches/{id}/progress`
+
+A peer working on an outbound dispatch can report progress so the hub agent can
+follow it on the progress board.
+
+```json
+{ "stage": "geocoding the address", "percent": 50, "note": null }
+```
+
+Returns `{"dispatch": {…}}` with the new `progress` field; `400` for an unknown
+dispatch, and a no-op once the dispatch is no longer `sent`.
 
 ## 3. Reverse dispatch (hub → peer)
 
@@ -301,6 +409,15 @@ errors.
 | `cells_task_submit` | `prompt` (required), `name` |
 | `cells_task_result` | `taskId` (required), `waitSeconds` (0–30, default 0) |
 | `cells_peer_register` | `name` (required), `callbackUrl`, `capabilities` (string array) |
+| `cells_progress` | `limit` (1–200) |
+| `cells_file_list` | `limit` (1–200) |
+| `cells_file_get` | `fileId` (required) — returns metadata plus a download `url` |
+| `cells_file_upload` | `name` and `base64` (required), `mediaType`, `note`, `taskId` — capped by `maxInlineBytes` |
+
+Task results carry `progress`, `progressHistory`, and `files`. `cells_file_upload`
+is for small files only: above `maxInlineBytes` the tool answers `isError: true`
+and tells the peer to POST the raw bytes to the files route instead, which is
+where large transfers belong.
 
 Results are a single `text` block holding pretty-printed JSON: the same
 documents the REST routes return (`cells_info` → the descriptor;
@@ -322,6 +439,13 @@ POST /mcp
 | `maxPromptChars` | 8000 | Truncated at ingest |
 | `maxAnswerChars` | 20000 | Truncated at ingest |
 | `maxBodyBytes` | 262144 | `413` |
+| `maxFileBytes` | 26214400 | Upload `413`; `cells_files` `share` refuses a larger file |
+| `maxInlineBytes` | 1048576 | `cells_file_upload` answers `isError` |
+| `maxStoreBytes` | 524288000 | Oldest files are pruned |
+| `maxFiles` | 200 | Oldest files are pruned |
+| `fileRetentionMs` | 604800000 | Files older than this are pruned |
+| `maxEventStreams` | 8 | `429` on the next `/events` connection |
+| `maxEventsBuffered` | 500 | Older events need a `reset` and a full re-read |
 | `requestLimitPerMinute` | 240 per address | `429` |
 | `taskTimeoutMs` | 600000 | Task becomes `timeout` |
 | `dispatchTimeoutMs` | 15000 | Dispatch left `sent` |

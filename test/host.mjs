@@ -9,7 +9,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -65,16 +65,17 @@ function createFakeContext() {
 /**
  * Create a fake hub agent that records what the plugin delivers.
  * @param {string} id - session id.
+ * @param {string} [cwd] - workspace directory reported by the session header.
  * @returns {{ agent: object, followups: string[], injections: string[] }} the fixture.
  */
-function createFakeAgent(id) {
+function createFakeAgent(id, cwd) {
   const followups = []
   const injections = []
   return {
     followups,
     injections,
     agent: {
-      session: { id },
+      session: { id, ...(cwd === undefined ? {} : { header: { cwd } }) },
       status: 'idle',
       followup(message) {
         followups.push(message.content.map(block => block.text).join('\n'))
@@ -125,7 +126,9 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
       'cells_bind',
       'cells_board',
       'cells_dispatch',
+      'cells_files',
       'cells_status',
+      'cells_task_progress',
       'cells_task_reply',
       'cells_tasks',
     ])
@@ -161,6 +164,11 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
     assert.match(followups[0], /<<<PEER CONTENT/)
     assert.match(followups[0], /cells_task_reply/)
     assert.match(followups[0], /summarize the workspace/)
+
+    // Progress is reported by the hub agent and lands on the task.
+    const progress = await tools.get('cells_task_progress').execute({ taskId: first.task.id, stage: 'reading the workspace', percent: 30 }, {})
+    assert.equal(progress.task.progress.stage, 'reading the workspace')
+    assert.equal(progress.task.progress.percent, 30)
 
     // A second task waits: only one task is handed over at a time.
     const second = await (await fetch(`${base}/api/v1/tasks`, {
@@ -225,6 +233,51 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
     fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(2000) }),
     'the listener is closed after dispose',
   )
+})
+
+test('files are shared from the workspace and taken back, never from an arbitrary path', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const workspace = mkdtempSync(join(tmpdir(), 'cells-workspace-'))
+  const { agent } = createFakeAgent('session-files-1', workspace)
+  fixture.register(agent)
+
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready, 'the listener is up')
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    const files = fixture.tools.get('cells_files')
+
+    writeFileSync(join(workspace, 'notes.md'), '# notes\nhello peers\n', 'utf8')
+    const shared = await files.execute({ action: 'share', path: 'notes.md', note: 'demo' }, { agent })
+    assert.equal(shared.file.name, 'notes.md')
+    assert.equal(shared.file.mediaType, 'text/markdown')
+    assert.ok(shared.file.size > 0)
+
+    const listed = await files.execute({ action: 'list' }, { agent })
+    assert.equal(listed.files.length, 1)
+
+    // An absolute path outside the workspace is refused, even though the Host
+    // process itself could read it.
+    const outsideDirectory = mkdtempSync(join(tmpdir(), 'cells-outside-'))
+    const outsideFile = join(outsideDirectory, 'secret.txt')
+    writeFileSync(outsideFile, 'nope', 'utf8')
+    await assert.rejects(files.execute({ action: 'share', path: outsideFile }, { agent }), /must be a file inside/)
+
+    const taken = await files.execute({ action: 'take', fileId: shared.file.id }, { agent })
+    assert.ok(taken.saved.path.startsWith(workspace), 'the copy landed inside the workspace')
+    assert.match(taken.saved.path, /\.cells-inbox/)
+    assert.equal(readFileSync(taken.saved.path, 'utf8'), '# notes\nhello peers\n')
+
+    await assert.rejects(
+      files.execute({ action: 'take', fileId: shared.file.id, dest: '../escape.txt' }, { agent }),
+      /must stay inside/,
+    )
+  } finally {
+    dispose()
+  }
 })
 
 test('a new instance supersedes the previous one instead of losing the port', async () => {

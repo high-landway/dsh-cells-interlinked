@@ -17,10 +17,45 @@ import { Store } from '../lib/store.js'
 import { createCollab } from '../lib/collab.js'
 import { createMcp } from '../lib/mcp.js'
 import { createHttpApi } from '../lib/http-api.js'
+import { createEvents } from '../lib/events.js'
+import { createBlobStore } from '../lib/files.js'
 import { BEACON_TYPE, PROBE_TEXT, createDiscovery } from '../lib/discovery.js'
 
 /** @param {number} ms - delay in milliseconds. */
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/**
+ * Read a server-sent event stream until a marker appears.
+ * @param {string} url - stream URL.
+ * @param {{ trigger?: () => Promise<void>, until: string, timeoutMs?: number }} options - read options.
+ * @returns {Promise<{ ok: boolean, text: string }>} collected text.
+ */
+async function collectSse(url, { trigger, until, timeoutMs = 5000 }) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let text = ''
+  try {
+    const response = await fetch(url, { signal: controller.signal })
+    const type = response.headers.get('content-type') ?? ''
+    if (!type.startsWith('text/event-stream')) return { ok: false, text: `unexpected content-type: ${type}` }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    if (typeof trigger === 'function') await trigger()
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+      if (text.includes(until)) break
+    }
+    await reader.cancel().catch(() => {})
+    return { ok: text.includes(until), text }
+  } catch {
+    return { ok: text.includes(until), text }
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}
 
 /** @returns {object} test settings; ports stay 0 so the OS assigns free ones. */
 function makeConfig() {
@@ -45,6 +80,16 @@ function makeConfig() {
     maxAnswerChars: 2000,
     requestLimitPerMinute: 10000,
     maxBodyBytes: 65536,
+    filesEnabled: true,
+    allowPeerUploads: true,
+    // Deliberately small so the over-limit upload is cheap to test.
+    maxFileBytes: 4096,
+    maxStoreBytes: 1000000,
+    maxFiles: 10,
+    fileRetentionMs: 604800000,
+    maxInlineBytes: 4096,
+    maxEventStreams: 4,
+    maxEventsBuffered: 200,
   }
 }
 
@@ -90,9 +135,12 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     inject: () => true,
     resolve: () => undefined,
   }
+  const events = createEvents({ capacity: config.maxEventsBuffered })
+  const blobs = createBlobStore({ directory: join(directory, 'files') })
   const store = new Store({
     persistPath: statePath,
     limits: { board: 50, pendingTasks: 10, messageChars: 1000, promptChars: 1000, answerChars: 2000 },
+    events,
   })
   const describe = () => ({
     name: config.displayName,
@@ -109,9 +157,9 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     counts: { board: { count: 0, lastSeq: 0 }, tasks: { queued: 0, delivered: 0, settled: 0, total: 0 }, peers: 0, dispatches: { open: 0, total: 0 } },
     tools: [],
   })
-  const collab = createCollab({ store, hub, config, describe, pump: () => pumpOutcome })
-  const mcp = createMcp({ collab })
-  const httpApi = createHttpApi({ config, collab, mcp, describe })
+  const collab = createCollab({ store, hub, config, describe, pump: () => pumpOutcome, blobs })
+  const mcp = createMcp({ collab, config, describe })
+  const httpApi = createHttpApi({ config, collab, mcp, events, describe })
   const discovery = createDiscovery({
     config,
     facts: () => ({ instanceId: store.instanceId, name: config.displayName, host: 'smoke', httpPort: httpApi.snapshot().port, discoveryPort: config.discoveryPort, startedAt: store.startedAt, tools: mcp.descriptor().map(tool => tool.name) }),
@@ -170,12 +218,25 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     const queued = await (await fetch(`${base}/api/v1/tasks/${taskId}`)).json()
     assert.equal(queued.task.status, 'queued')
 
+    // --- progress ---
+    collab.taskProgress({ id: taskId, stage: 'reading files', percent: 40, note: 'two of five' })
+    const progressBoard = await (await fetch(`${base}/api/v1/progress`)).json()
+    const tracked = progressBoard.tasks.find(task => task.id === taskId)
+    assert.equal(tracked.progress.stage, 'reading files')
+    assert.equal(tracked.progress.percent, 40)
+    assert.equal(tracked.progressHistory.length, 1)
+    assert.equal(progressBoard.counts.tasks.queued, 1)
+    assert.ok(progressBoard.files !== undefined, 'the board reports the file store')
+
     const waiting = fetch(`${base}/api/v1/tasks/${taskId}?wait=5`).then(response => response.json())
     await delay(200)
     store.settleTask(taskId, { status: 'done', answer: '42' })
     const settled = await waiting
     assert.equal(settled.task.status, 'done')
     assert.equal(settled.task.answer, '42')
+
+    const results = await (await fetch(`${base}/api/v1/results`)).json()
+    assert.ok(results.results.some(item => item.id === taskId && item.status === 'done'), 'settled work appears in the results view')
 
     const unknown = await (await fetch(`${base}/api/v1/tasks/t-nope`)).json()
     assert.equal(unknown.found, false)
@@ -201,8 +262,46 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     const peerList = await (await fetch(`${base}/api/v1/peers`)).json()
     assert.equal(peerList.peers.length, 1)
 
+    // --- files ---
+    const uploadResponse = await fetch(`${base}/api/v1/files?name=note.txt`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', 'x-cells-peer': 'Peer A' },
+      body: 'hello file',
+    })
+    assert.equal(uploadResponse.status, 201)
+    const uploaded = await uploadResponse.json()
+    assert.equal(uploaded.file.name, 'note.txt')
+    assert.equal(uploaded.file.mediaType, 'text/plain')
+    assert.equal(uploaded.file.size, 10)
+
+    const download = await fetch(`${base}/api/v1/files/${uploaded.file.id}`)
+    assert.equal(download.status, 200)
+    assert.equal(download.headers.get('content-type'), 'text/plain')
+    assert.equal(await download.text(), 'hello file')
+
+    assert.equal((await fetch(`${base}/api/v1/files/f-nope`)).status, 404, 'an unknown file id is a 404')
+
+    const oversized = await fetch(`${base}/api/v1/files?name=big.bin`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: Buffer.alloc(config.maxFileBytes + 1024, 7),
+    })
+    assert.equal(oversized.status, 413, 'an upload over maxFileBytes is refused')
+
+    const fileList = await (await fetch(`${base}/api/v1/files`)).json()
+    assert.equal(fileList.files.length, 1)
+    assert.equal(fileList.summary.count, 1)
+    assert.equal(fileList.summary.bytes, 10)
+
     // --- dispatch result route ---
     const dispatch = store.addDispatch({ peer: peerBody.peer, prompt: 'check the queue' })
+    const dispatchProgress = await fetch(`${base}/api/v1/dispatches/${dispatch.id}/progress`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stage: 'asking the peer', percent: 50 }),
+    })
+    assert.equal(dispatchProgress.status, 200)
+    assert.equal((await dispatchProgress.json()).dispatch.progress.stage, 'asking the peer')
     const result = await fetch(`${base}/api/v1/dispatches/${dispatch.id}/result`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -235,8 +334,10 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
     })).json()
-    assert.equal(listed.result.tools.length, 6)
-    assert.ok(listed.result.tools.some(tool => tool.name === 'cells_task_submit'))
+    assert.equal(listed.result.tools.length, 10)
+    for (const name of ['cells_task_submit', 'cells_progress', 'cells_file_list', 'cells_file_get', 'cells_file_upload']) {
+      assert.ok(listed.result.tools.some(tool => tool.name === name), `${name} is served`)
+    }
 
     const beforeMcpPost = await (await fetch(`${base}/api/v1/board?limit=1`)).json()
     const called = await (await fetch(`${base}/mcp`, {
@@ -248,6 +349,36 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     const calledValue = JSON.parse(called.result.content[0].text)
     assert.equal(calledValue.message.from.name, 'Peer B')
     assert.equal(calledValue.message.seq, beforeMcpPost.lastSeq + 1, 'one MCP post appends exactly one board message')
+
+    // --- MCP file transfer ---
+    const inline = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-cells-peer': 'Peer B' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'cells_file_upload', arguments: { name: 'mcp.txt', mediaType: 'text/plain', base64: Buffer.from('mcp bytes').toString('base64') } },
+      }),
+    })).json()
+    assert.equal(inline.result.isError, false, inline.result.content?.[0]?.text)
+    const inlineValue = JSON.parse(inline.result.content[0].text)
+    assert.match(inlineValue.url, /\/api\/v1\/files\/f-/)
+
+    const fetchedBytes = await (await fetch(inlineValue.url)).text()
+    assert.equal(fetchedBytes, 'mcp bytes', 'the URL from MCP downloads the same bytes')
+
+    const tooLargeInline = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'cells_file_upload', arguments: { name: 'huge.bin', base64: Buffer.alloc(config.maxInlineBytes + 10, 3).toString('base64') } },
+      }),
+    })).json()
+    assert.equal(tooLargeInline.result.isError, true, 'an inline upload over maxInlineBytes is rejected with guidance')
 
     const unknownTool = await (await fetch(`${base}/mcp`, {
       method: 'POST',
@@ -262,6 +393,25 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
       body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'nope/nope' }),
     })).json()
     assert.equal(unknownMethod.error.code, -32601)
+
+    // --- event stream ---
+    const replay = await collectSse(`${base}/api/v1/events?since=0`, { until: 'event: board' })
+    assert.equal(replay.ok, true, replay.text.slice(0, 200))
+    assert.match(replay.text, /^id: \d+$/m, 'every event carries a resumable sequence id')
+    const highest = Math.max(...[...replay.text.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1])))
+    assert.ok(highest > 0)
+
+    const live = await collectSse(`${base}/api/v1/events?since=${highest}`, {
+      until: 'event: file',
+      trigger: async () => {
+        await fetch(`${base}/api/v1/files?name=live.txt`, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain' },
+          body: 'live',
+        })
+      },
+    })
+    assert.equal(live.ok, true, live.text.slice(0, 200))
 
     // --- discovery ---
     const discoverySnapshot = discovery.snapshot()

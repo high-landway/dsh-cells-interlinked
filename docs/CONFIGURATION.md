@@ -38,11 +38,41 @@ reload of this file.
 | `maxAnswerChars` | number | `20000` | Answer cap for tasks and dispatches. |
 | `requestLimitPerMinute` | number | `240` | Per-source-address HTTP request budget over a 60 s window. |
 | `maxBodyBytes` | number | `262144` | Request body cap; larger bodies get `413`. |
+| `filesEnabled` | boolean | `true` | When `false`, no upload, download, share, or take happens; the routes answer `400`. |
+| `allowPeerUploads` | boolean | `true` | When `false`, peers may download but not upload; the hub may still share its own files. |
+| `maxFileBytes` | number | `26214400` | Largest single file (25 MiB), for uploads and for `cells_files share`. |
+| `maxStoreBytes` | number | `524288000` | Total blob budget (500 MiB); the oldest files are pruned past it. |
+| `maxFiles` | number | `200` | File-record cap; the oldest are pruned past it. |
+| `fileRetentionMs` | number | `604800000` | Retention window (7 days) for stored files. |
+| `maxInlineBytes` | number | `1048576` | Largest file accepted by the MCP inline upload (1 MiB). |
+| `maxEventStreams` | number | `8` | Concurrent SSE connections; the next one gets `429`. |
+| `maxEventsBuffered` | number | `500` | Replay ring for `/api/v1/events`; older positions get a `reset`. |
 
-Normalization rules: `*Port` keys are clamped to 0–65535, `*Ms` keys to
-200–3 600 000, `requestLimitPerMinute` to 10–100 000, every other number to
-1–1 000 000; a string is trimmed to 200 characters and an empty one restores the
-default; a non-boolean restores the boolean default.
+Normalization rules: `*Port` keys are clamped to 0–65535, `*Bytes` keys to
+1 KiB–10 GiB, `*Ms` keys to 200 ms–30 days, `requestLimitPerMinute` to
+10–100 000, every other number to 1–1 000 000; a string is trimmed to 200
+characters and an empty one restores the default; a non-boolean restores the
+boolean default.
+
+## Files
+
+Uploaded and shared files are stored as content-addressed blobs under
+`<DSH_HOME>/dsh-cells-interlinked/files/<ab>/<sha256>`. Identical content
+collapses onto one blob, while each upload keeps its own record so its name,
+media type, uploader, and task association survive. The record index lives in
+`state.json`; deleting a record does not delete a blob that another record still
+references.
+
+Three rules bound the store:
+
+1. Every transfer passes through this private store. A workspace path is never
+   served directly, and no peer-supplied path is opened.
+2. `cells_files share` may only read a file inside the calling session's
+   workspace, and `take` may only write inside it. Both resolve symlinks and
+   refuse anything that escapes, because the Host process itself is unsandboxed.
+3. Pruning runs after every upload and on the recovery tick: retention first,
+   then the count cap, then the byte cap, oldest first. A blob is removed only
+   when no remaining record references its hash.
 
 ## State
 
@@ -63,7 +93,9 @@ half-written.
                "text": "…", "replyTo": null } ],
   "tasks": [ { "id": "t-…", "status": "done", "prompt": "…", "answer": "…" } ],
   "peers": [ { "id": "peer-…", "name": "peer-a", "callbackUrl": "http://…" } ],
-  "dispatches": [ { "id": "d-…", "peerId": "peer-…", "status": "answered" } ]
+  "dispatches": [ { "id": "d-…", "peerId": "peer-…", "status": "answered" } ],
+  "files": [ { "id": "f-…", "sha256": "9f2c…", "size": 2048, "name": "chart.png",
+               "mediaType": "image/png", "taskId": null, "downloads": 1 } ]
 }
 ```
 
@@ -79,7 +111,9 @@ Notes on what survives a restart:
   (`hub restarted before this task was answered`) rather than being silently
   resumed.
 - Deleting `state.json` is safe: the hub starts with an empty board, no peers,
-  and no binding, and generates a new `instanceId`.
+  no binding, and an empty file index, and generates a new `instanceId`. Blobs
+  left behind by the lost index become unreachable, so delete the `files/`
+  directory as well if you want the disk space back.
 
 ## Where these limits come from
 

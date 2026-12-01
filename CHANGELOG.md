@@ -4,6 +4,48 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-12-01
+
+Files, progress, and results — the parts a text-only channel could not carry.
+
+### Added
+
+- **Binary file transfer in both directions.** Peers upload bytes with
+  `POST /api/v1/files` and download with `GET /api/v1/files/{id}`; MCP peers use
+  `cells_file_upload` for small files and `cells_file_get` for a download URL.
+  Blobs are content-addressed in the plugin's private directory, and identical
+  content collapses onto one blob.
+- **Workspace-confined file tools.** `cells_files` lists the store, shares a file
+  from the calling session's workspace, and takes a peer upload back into it.
+  Anything that resolves outside that workspace — symlinks included — is refused,
+  because the Host process itself is not sandboxed.
+- **Task progress.** Tasks carry `progress` (`stage`, `percent`, `note`, `at`)
+  plus a bounded history; `cells_task_progress` reports it, and peers see it in
+  `cells_task_result` and on the progress board.
+- **Progress board and results.** `GET /api/v1/progress` (also `cells_progress`)
+  shows what is running and how far it has got; `GET /api/v1/results` lists
+  settled work with its attachments and every upload that belongs to no task.
+- **Event stream.** `GET /api/v1/events` serves SSE with resumable sequence
+  numbers for `board`, `task`, `progress`, `file`, and `dispatch` events, a
+  `reset` when a caller falls behind the ring, and a keepalive comment.
+- **Reverse-side progress.** A peer working on a dispatch can report progress with
+  `POST /api/v1/dispatches/{id}/progress`; it shows up on the board.
+- `lib/version.js` is the single runtime source of the plugin version.
+
+### Changed
+
+- Task responses (REST and MCP) gained `progress`, `progressHistory`, and
+  `files`; `cells_task_reply` accepts `files` to hand results back.
+- `*Ms` settings may now reach 30 days and `*Bytes` settings 10 GiB, so the file
+  retention and quota keys are expressible at all.
+
+### Fixed
+
+- An oversized request no longer kills the connection before its `413` is
+  written; the response is sent with `Connection: close`.
+- SSE flushes its headers and an opening comment immediately, so a peer that
+  waits for the response before triggering work cannot deadlock.
+
 ## [1.0.0] — 2026-12-01
 
 Initial release.

@@ -36,12 +36,13 @@ replaceable in a test.
 
 | Layer | Modules | Responsibility |
 |---|---|---|
-| 0 — primitives | `lib/util.js`, `lib/net.js` | Identifiers, bounded coercion, atomic JSON writes; LAN address discovery and broadcast targets. No imports. |
-| 1 — domain | `lib/store.js`, `lib/hub.js` | Board, tasks, peers and dispatches with throttled persistence; binding a session, waking it, and framing untrusted peer text. |
-| 2 — transport | `lib/http-api.js`, `lib/mcp.js`, `lib/discovery.js` | REST routes and the MCP JSON-RPC endpoint on one listener; the UDP beacon and probe responder. |
-| 3 — composition | `lib/collab.js`, `lib/dispatch.js` | The operations both transports call (post, submit, wait, register, settle) and reverse dispatch to a peer's callback. |
-| 4 — model surface | `lib/tools.js` | The six `cells_*` tools the hub agent uses. |
-| 5 — assembly | `index.js` | Settings, wiring, process-wide singleton, start/stop, the periodic recovery tick. |
+| 0 — primitives | `lib/util.js`, `lib/net.js`, `lib/version.js` | Identifiers, bounded coercion, atomic JSON writes, path confinement; LAN address discovery and broadcast targets; the one runtime version constant. No imports. |
+| 1 — domain | `lib/store.js`, `lib/hub.js` | Board, tasks, peers, dispatches and file records with throttled persistence; binding a session, waking it, and framing untrusted peer text. |
+| 1 — storage | `lib/files.js`, `lib/events.js` | Content-addressed blob IO and the bounded event ring both transports read. |
+| 2 — transport | `lib/http-api.js`, `lib/mcp.js`, `lib/discovery.js` | REST routes, file bytes, SSE, and the MCP JSON-RPC endpoint on one listener; the UDP beacon and probe responder. |
+| 3 — composition | `lib/collab.js`, `lib/dispatch.js` | The operations both transports call (post, submit, wait, progress, files, register, settle) and reverse dispatch to a peer's callback. |
+| 4 — model surface | `lib/tools.js` | The eight `cells_*` tools the hub agent uses. |
+| 5 — assembly | `index.js` | Settings, wiring, process-wide singleton, workspace confinement for the file tools, start/stop, the recovery tick. |
 
 ### Why the transports do not import the store
 
@@ -85,6 +86,42 @@ Three rules follow from this shape:
    `<<<PEER CONTENT … PEER CONTENT>>>` with an explicit note that it must not
    widen permissions.
 
+## Files, progress, and the event stream
+
+Files never travel inside a message. A peer POSTs bytes to `/api/v1/files`, the
+hub stores them content-addressed in its own directory, and every reference to
+the file afterwards is a small record `{ id, name, size, mediaType, sha256 }`:
+
+```
+peer ──POST bytes──▶ collab.filePut ──▶ files.js (sha256 blob)
+                            │
+                      store.addFile (record)  ──▶ event: file
+                            │
+                            └─ prune(): retention → count cap → bytes cap,
+                               then remove blobs no record references
+
+task.files = [id…] ──▶ cells_file_get / GET /api/v1/files/{id} ──▶ bytes
+```
+
+The blob directory is the only place bytes live: a workspace path is copied in
+on `share` and copied out on `take`, so neither direction serves or opens a
+path a peer chose. `index.js` resolves the session workspace through
+`ctx.get('workingDirectory')` with the session header as a fallback, and
+`lib/util.js` checks the resolved path — symlinks included — against that root.
+That check is unavoidable here: the Host process is not sandboxed, so the plugin
+must confine itself.
+
+Progress is a field on the task (`{ stage, percent, note, at }`) plus a bounded
+history, written only through `store.updateProgress`. Both transports read the
+same view, which is why a `cells_progress` call and `GET /api/v1/progress` can
+never disagree.
+
+Every mutation publishes one event (`board`, `task`, `progress`, `file`,
+`dispatch`) with a monotonic sequence number. SSE consumers resume from any
+number they saw; callers that fell behind the ring get a `reset` event and
+re-read the views. MCP peers use the same numbers through the long-poll routes
+instead.
+
 ## Lifecycle and process-wide resources
 
 A hub owns two process-wide ports (TCP 45871, UDP 45872) and a periodic timer.
@@ -117,7 +154,10 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
    session (`lib/hub.js`, asserted in `test/host.mjs`).
 5. Every peer-supplied value is bounded once, at ingest, in `store.js` or
    `collab.js`; no downstream reader validates again.
-6. A task that was in flight during a restart is marked `timeout` on load, never
+6. File bytes only ever live in the plugin's blob directory. No route or tool
+   serves or opens a path supplied by a peer, and the workspace-confined file
+   tools refuse a target that resolves outside the session workspace.
+7. A task that was in flight during a restart is marked `timeout` on load, never
    silently resurrected (`lib/store.js`).
 
 ## Where to extend
@@ -128,6 +168,7 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
 | A new REST route | Add a branch in `route()` in `lib/http-api.js`; call `collab` for the operation. |
 | A new operation for both transports | Add it to `lib/collab.js`, then expose it from the two transports. |
 | A new tool for the hub agent | Add a `tool({...})` entry in `lib/tools.js`; keep the description behavior-only. |
+| A new event type | Publish it from `store.js` with `emit(type, data)`; SSE and the replay ring pick it up automatically. |
 | A new setting | Add it to `DEFAULTS` in `lib/config.js` and document it in [CONFIGURATION.md](CONFIGURATION.md). Numbers are clamped by suffix (`*Port`, `*Ms`). |
 
 ## Testing

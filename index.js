@@ -19,6 +19,9 @@ import { createHttpApi } from './lib/http-api.js'
 import { createMcp } from './lib/mcp.js'
 import { createCollab } from './lib/collab.js'
 import { registerTools } from './lib/tools.js'
+import { createEvents } from './lib/events.js'
+import { createBlobStore } from './lib/files.js'
+import { VERSION } from './lib/version.js'
 import { hostName, lanAddresses } from './lib/net.js'
 
 /** Cordis plugin name. */
@@ -28,7 +31,7 @@ export const name = 'cells-interlinked'
 export const inject = ['agents', 'tools']
 
 /** Plugin version reported to peers. */
-export const VERSION = '1.0.0'
+export { VERSION }
 
 /**
  * Process-wide slot for the live hub. A hub owns two process-global ports, so a
@@ -79,6 +82,11 @@ export function apply(ctx, rowConfig) {
     return undefined
   }
 
+  // Shared state, event stream, and the file store live for the whole instance:
+  // every transport reads the same objects, so MCP and HTTP never disagree.
+  const events = createEvents({ capacity: config.maxEventsBuffered })
+  const blobs = createBlobStore({ directory: loaded.filesPath, log })
+
   const store = new Store({
     persistPath: loaded.statePath,
     limits: {
@@ -88,9 +96,38 @@ export function apply(ctx, rowConfig) {
       promptChars: config.maxPromptChars,
       answerChars: config.maxAnswerChars,
     },
+    events,
     log,
   })
   const hub = createHub({ ctx, store, config, log })
+
+  // The workspace a session may share files from and take files into. The
+  // Host is unsandboxed, so confinement is enforced here, by the tool.
+  const workingDirectory = (() => {
+    try {
+      return ctx.get?.('workingDirectory')
+    } catch {
+      return undefined
+    }
+  })()
+
+  /**
+   * Resolve the workspace root of the calling agent.
+   * @param {{ agent?: object }} exec - tool execution context.
+   * @returns {string | null} absolute directory, or null when unknown.
+   */
+  function workspaceOf(exec) {
+    const agent = exec?.agent
+    if (agent === undefined) return null
+    try {
+      const resolved = workingDirectory?.get?.(agent.session)
+      if (typeof resolved === 'string' && resolved.length > 0) return resolved
+    } catch {
+      // Fall through to the session header.
+    }
+    const fromHeader = agent.session?.header?.cwd
+    return typeof fromHeader === 'string' && fromHeader.length > 0 ? fromHeader : null
+  }
 
   let httpApi
   let discoverySvc
@@ -161,7 +198,7 @@ export function apply(ctx, rowConfig) {
       discovery: discoverySvc?.snapshot?.() ?? { started: false, error: 'not started', port: config.discoveryPort },
       hub: { bound: binding.bound, live: binding.live },
       authentication: 'none',
-      counts: { board: counters.board, tasks: counters.tasks, peers: counters.peers, dispatches: counters.dispatches },
+      counts: { board: counters.board, tasks: counters.tasks, peers: counters.peers, dispatches: counters.dispatches, files: counters.files },
       tools: mcp.descriptor(),
       guide: {
         mcp: 'POST JSON-RPC 2.0 to the mcp URL with Accept: application/json, text/event-stream.',
@@ -186,9 +223,9 @@ export function apply(ctx, rowConfig) {
     return { ...outcome, taskId: next.id }
   }
 
-  const collab = createCollab({ store, hub, config, log, describe, pump })
-  const mcp = createMcp({ collab })
-  httpApi = createHttpApi({ config, collab, mcp, describe, log })
+  const collab = createCollab({ store, hub, config, log, describe, pump, blobs })
+  const mcp = createMcp({ collab, config, describe })
+  httpApi = createHttpApi({ config, collab, mcp, events, describe, log })
   discoverySvc = createDiscovery({ config, log, facts })
 
   const disposeTools = registerTools({
@@ -200,6 +237,7 @@ export function apply(ctx, rowConfig) {
     describe,
     pump,
     configPath: loaded.configPath,
+    workspaceOf,
     log,
   })
 
@@ -224,6 +262,11 @@ export function apply(ctx, rowConfig) {
       }
     }
     if (store.listTasks({ status: 'delivered', limit: 1 }).length === 0) pump()
+    // Retention and quota are enforced on a timer as well as on upload, so an
+    // idle hub still releases disk.
+    Promise.resolve(collab.prune()).catch(error => {
+      log.warn(`cannot prune the file store: ${error instanceof Error ? error.message : String(error)}`)
+    })
   }
 
   const timer = setInterval(tick, 5000)
@@ -238,6 +281,7 @@ export function apply(ctx, rowConfig) {
     httpApi.stop()
     disposeTools()
     store.dispose()
+    events.dispose()
     if (globalThis[INSTANCE_KEY]?.stop === dispose) delete globalThis[INSTANCE_KEY]
     log.info('collaboration hub stopped')
   }
