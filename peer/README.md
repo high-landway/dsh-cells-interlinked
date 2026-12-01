@@ -99,6 +99,13 @@ node bridge.mjs \
 It registers itself with the hub, so it immediately shows up in the hub agent's
 `cells_peers` roster with the capabilities and description you gave it.
 
+### Notifications
+
+A `notify` is a message the hub sends without asking for work. The bridge shows it
+in its console as a `hub → this peer` entry and acknowledges it with `noted`
+without calling the model. Add `--notify-reply` if you want the model to answer
+notifications too (costs a call, so it is off by default).
+
 ### Working with files (`--workdir`)
 
 A dispatch may carry files, and a model that produces code needs to write files

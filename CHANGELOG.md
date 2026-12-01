@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] — 2026-12-01
+
+A message that only wants to be seen.
+
+### Added
+
+- **`cells_notify`** (agent) — push a message to peers without asking for work.
+  The peer shows it in its own console and acknowledges it; no model call is spent
+  unless the bridge was started with `--notify-reply`.
+- Dispatch records carry `kind: "dispatch" | "notify"`, and the outbound payload
+  tells the receiver which one it received. The result route accepts the new
+  terminal status `noted`.
+- Peer stats gained `notified`, kept apart from `answered` and `failed`, so a hub
+  that sends updates does not make its peers look unreliable.
+- The bridge console shows notifications as ordinary `hub → this peer` entries and
+  counts them in its own `notified` counter.
+
+### Changed
+
+- A notification counts toward `maxOpenDispatchesPerPeer` until it is
+  acknowledged, so it can never be silently stacked.
+
 ## [1.8.0] — 2026-12-01
 
 Discovery works on virtual LANs that do not forward broadcast.

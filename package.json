@@ -1,6 +1,6 @@
 {
   "name": "dsh-cells-interlinked",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Publish one DeepSeek Harness as a LAN collaboration hub: an MCP endpoint, a JSON HTTP endpoint, and a UDP discovery beacon that other agents on the network can find and use.",
   "keywords": [
     "deepseek",

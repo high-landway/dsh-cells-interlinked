@@ -116,6 +116,24 @@ Change records are bounded (200), persisted with the rest of the state, and
 published as `change` events, so the hub agent, the board, and an SSE subscriber
 all see the same attribution.
 
+## Notifications: delivering without asking for work
+
+A dispatch says "do this and answer". Sometimes the hub only wants to say
+something — a status line, a heads-up, context for the next task. Wrapping that in
+a dispatch would force the peer to answer (and, if it is a paid API, to spend a
+call), so a dispatch carries a `kind`:
+
+| kind | receiver does | terminal status |
+|---|---|---|
+| `dispatch` | runs its command or model and answers | `answered` / `failed` / `timeout` |
+| `notify` | shows the text in its own console, acknowledges | `noted` |
+
+Everything else is shared: the same delivery paths (callback or inbox), the same
+per-peer limit, the same result route. `store.peerStats` keeps `notified` apart
+from `answered` and `failed`, so a chatty hub does not make its peers look
+unreliable. The bridge only runs the model for a notification when started with
+`--notify-reply`; otherwise acknowledging costs nothing.
+
 ## Files, progress, and the event stream
 
 Files move in three directions, always through the hub's content-addressed store:

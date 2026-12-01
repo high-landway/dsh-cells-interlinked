@@ -382,6 +382,7 @@ The hub POSTs to a registered peer's `callbackUrl`:
   "type": "dsh-cells-interlinked-dispatch",
   "v": 1,
   "dispatchId": "d-5e8b1f0c22",
+  "kind": "dispatch",
   "from": { "name": "main agent", "session": "session-abc", "remote": false },
   "prompt": "what is the current outdoor temperature?",
   "replyUrl": "http://192.168.1.5:45871/api/v1/dispatches/d-5e8b1f0c22/result",
@@ -393,6 +394,12 @@ The hub POSTs to a registered peer's `callbackUrl`:
   ]
 }
 ```
+
+`kind` is `dispatch` (do the work and answer) or `notify` (show it and acknowledge).
+A notification asks for no work: the receiver displays the prompt, replies with
+`{"status": "noted"}` and spends no model call unless its operator opted in. It
+still counts toward the per-peer limit until acknowledged, and `noted` is its own
+counter — it is never counted as answered or failed.
 
 `files` carries whatever the hub agent attached with `cells_dispatch(files: [...])`; the
 URLs are the same download route the hub serves, so a receiver only has to fetch

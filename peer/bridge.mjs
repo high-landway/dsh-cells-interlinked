@@ -49,6 +49,7 @@ export const DEFAULTS = {
   description: undefined,
   registerIntervalMs: 60000,
   progress: true,
+  notifyReply: false,
   quiet: false,
   inbox: false,
   workdir: undefined,
@@ -145,6 +146,7 @@ export function optionsFromArgv(argv) {
   options.description = text('description')
   options.quiet = raw['quiet'] === true
   options.progress = raw['progress'] !== false
+  options.notifyReply = raw['notify-reply'] === true
   options.inbox = raw['inbox'] === true
   options.sse = raw['sse'] === true
   options.workdir = text('workdir')
@@ -229,7 +231,7 @@ export async function createBridge(options) {
   const log = message => {
     if (!options.quiet) process.stderr.write(`[bridge ${options.name}] ${message}\n`)
   }
-  const stats = { received: 0, answered: 0, failed: 0, rejected: 0, inflight: 0 }
+  const stats = { received: 0, answered: 0, failed: 0, notified: 0, rejected: 0, inflight: 0 }
   let modulePromise = null
   /** The conversation this peer shows its operator, newest last. */
   const entries = []
@@ -282,7 +284,7 @@ export async function createBridge(options) {
     try {
       const state = await (await fetch('/state')).json()
       mode.textContent = state.mode === 'inbox' ? 'polls its inbox' : 'accepts callbacks'
-      stat.textContent = state.stats.answered + ' answered · ' + state.stats.failed + ' failed · ' + state.stats.inflight + ' running'
+      stat.textContent = state.stats.answered + ' answered · ' + state.stats.notified + ' notified · ' + state.stats.failed + ' failed · ' + state.stats.inflight + ' running'
       if (state.entries.length === 0) { log.innerHTML = '<div class="empty">waiting for the hub…</div>'; return }
       log.innerHTML = state.entries.map(entry =>
         '<div class="row ' + (entry.role === 'hub' ? 'hub' : 'peer') + '">' +
@@ -540,6 +542,22 @@ export async function createBridge(options) {
     }
 
     try {
+      // A notification asks for an acknowledgement, not for work: show it and
+      // acknowledge without spending a model call unless the operator opted in.
+      if (dispatch.kind === 'notify') {
+        let replyText
+        if (options.notifyReply) {
+          try {
+            replyText = await answer(prompt, dispatch)
+          } catch (error) {
+            log(`notification reply failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        stats.notified += 1
+        await reply('noted', replyText)
+        log(`noted ${dispatch.dispatchId}`)
+        return
+      }
       if (options.progress && typeof progressUrl === 'string' && progressUrl.length > 0) {
         await postJson(progressUrl, { stage: `running ${options.exec ?? options.execModule}`, note: null }, { token: options.token })
       }

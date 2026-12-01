@@ -155,6 +155,7 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
       'cells_changes',
       'cells_dispatch',
       'cells_files',
+      'cells_notify',
       'cells_peers',
       'cells_status',
       'cells_task_progress',
@@ -752,6 +753,53 @@ test('a returned file is attributed to its peer and applied optimistically', asy
     const after = await fixture.tools.get('cells_changes').execute({ full: true }, {})
     assert.equal(after.changes.length, 2)
     assert.equal(after.changes[1].summary.conflicts, 1)
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
+test('a notification reaches a peer without asking it for work', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-notify-1')
+  fixture.register(agent)
+  const received = []
+  const peer = await startPeer(body => {
+    received.push(body)
+    return { status: 202, body: '' }
+  })
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'watcher', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`, capabilities: ['watch'] }),
+    })
+
+    const sent = await fixture.tools.get('cells_notify').execute({ target: 'watcher', text: 'build is green', waitSeconds: 0 }, { agent })
+    assert.equal(sent.dispatches[0].kind, 'notify')
+    assert.equal(sent.dispatches[0].status, 'sent')
+    assert.equal(received.length, 1)
+    assert.equal(received[0].kind, 'notify', 'the payload tells the peer it is a notification')
+    assert.equal(received[0].prompt, 'build is green')
+
+    await fetch(`${base}/api/v1/dispatches/${sent.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'noted' }),
+    })
+    const roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers[0].stats.notified, 1)
+    assert.equal(roster.peers[0].stats.answered, 0, 'a notification is not a worker answer')
+    assert.equal(roster.peers[0].stats.failed, 0)
+    assert.equal(roster.peers[0].available, true)
   } finally {
     peer.close()
     dispose()

@@ -222,6 +222,48 @@ test('the module hook answers, and a failure is reported as failed', async () =>
   }
 })
 
+test('a notification is shown and acknowledged without spending a model call', async () => {
+  const hub = await startHub()
+  const bridge = await createBridge({
+    ...DEFAULTS,
+    name: 'notify-peer',
+    bind: '127.0.0.1',
+    port: 0,
+    hub: hub.url,
+    token: '',
+    execModule: 'test/fixtures/respond.mjs',
+    registerIntervalMs: 0,
+    quiet: true,
+    progress: false,
+  })
+  try {
+    await bridge.ready
+    const payload = dispatchPayload(hub.url, { id: 'd-notice', prompt: 'heads up: main is running the test suite' })
+    payload.kind = 'notify'
+    const accepted = await fetch(`http://127.0.0.1:${bridge.port}/dispatch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(accepted.status, 202)
+
+    assert.ok(await waitUntil(() => hub.state.results.length === 1), 'the bridge acknowledged the notification')
+    const result = hub.state.results[0].body
+    assert.equal(result.status, 'noted')
+    assert.equal(result.answer, undefined, 'the model was not called for a notification')
+
+    const state = await (await fetch(`http://127.0.0.1:${bridge.port}/state`)).json()
+    assert.equal(state.stats.notified, 1)
+    assert.equal(state.entries.length, 1)
+    assert.equal(state.entries[0].role, 'hub')
+    assert.equal(state.entries[0].text, 'heads up: main is running the test suite')
+    assert.equal(bridge.stats().answered, 0)
+  } finally {
+    await bridge.close()
+    hub.close()
+  }
+})
+
 test('workdir mode carries files in and sends produced files back', async () => {
   const hub = await startHub()
   const workspace = mkdtempSync(join(tmpdir(), 'cells-bridge-workdir-'))
