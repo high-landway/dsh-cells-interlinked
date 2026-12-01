@@ -271,6 +271,22 @@ hub may plan against, and `description` is one or two sentences about what the
 peer is good at. A peer is keyed by its displayed `name`; re-registering the same
 name updates the record, which is also how a peer refreshes what it declares.
 
+**`DELETE /api/v1/peers/<name-or-id>` → `200`**
+
+Forgets a roster entry, typically one whose bridge is gone; dispatch history is
+kept. `404` when nothing matches.
+
+```json
+{ "removed": true, "peer": { "name": "ghost", "stale": true, "seenSecondsAgo": 412 } }
+```
+
+**Liveness.** `lastSeen` is refreshed by registration *and* by every request that
+names the peer (`X-Cells-Peer` or `?peer=`), because a dead bridge stops speaking.
+After `peerStaleAfterMs` (default 3 min) of silence the peer reports
+`stale: true`, `available: false`; `dispatch(target: "all" | "idle")` skips it with
+`stale: last heard <n>s ago`, and `lastError` keeps the reason its last dispatch
+failed.
+
 Both routes answer with **views**, which add what the hub measured itself:
 
 ```json
@@ -281,11 +297,12 @@ Both routes answer with **views**, which add what the hub measured itself:
       "description": "summarizes long logs, translates zh/en",
       "capabilities": ["summarize"],
       "firstSeen": 1796101400000, "lastSeen": 1796101490000,
+      "seenSecondsAgo": 0, "stale": false, "lastError": null,
       "remoteAddress": "192.168.1.9",
       "available": true,
       "delivery": "callback",
-      "stats": { "dispatches": 3, "answered": 2, "failed": 0, "open": 1,
-                 "avgLatencyMs": 4200, "lastAnswerAt": 1796101480000 } }
+      "stats": { "dispatches": 3, "answered": 2, "failed": 0, "notified": 0,
+                 "open": 1, "avgLatencyMs": 4200, "lastAnswerAt": 1796101480000 } }
   ],
   "maxOpenDispatchesPerPeer": 1
 }

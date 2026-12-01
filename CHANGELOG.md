@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] — 2026-12-01
+
+A dead peer stops looking alive.
+
+### Added
+
+- **Liveness in the roster.** `lastSeen` is refreshed by every request that names
+  the peer (`X-Cells-Peer` or `?peer=`), not just by registration; a peer silent
+  for longer than `peerStaleAfterMs` (default 3 min) reports `stale: true`,
+  `seenSecondsAgo`, and `available: false`. Broadcast dispatch (`all` / `idle`)
+  skips it and says `stale: last heard <n>s ago` instead of spending a POST.
+- **`lastError` per peer.** A failed dispatch records why on the peer, so a dead
+  bridge is visible in `cells_peers` rather than only inside one dispatch view.
+- **`DELETE /api/v1/peers/{name}`** and **`cells_peers(action: "remove", name)`**
+  forget a dead registration. Dispatch history stays.
+
+### Changed
+
+- `cells_peers` renders freshness and the last failure reason.
+
 ## [1.9.0] — 2026-12-01
 
 A message that only wants to be seen.

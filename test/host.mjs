@@ -806,6 +806,74 @@ test('a notification reaches a peer without asking it for work', async () => {
   }
 })
 
+test('a silent peer is marked stale, a failure is remembered, and the entry can be removed', async () => {
+  const { configPath } = prepareHome()
+  const config = JSON.parse(readFileSync(configPath, 'utf8'))
+  writeFileSync(configPath, JSON.stringify({ ...config, peerStaleAfterMs: 300 }, null, 2), 'utf8')
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-stale-1')
+  fixture.register(agent)
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+
+    // A callback URL on a closed port stands in for a bridge that died.
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'ghost', callbackUrl: 'http://127.0.0.1:1/dispatch' }),
+    })
+
+    let roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers[0].stale, false, 'a fresh registration is not stale')
+    assert.equal(roster.peers[0].available, true)
+
+    const sent = await fixture.tools.get('cells_dispatch').execute({ target: 'ghost', prompt: 'hi', waitSeconds: 0 }, { agent })
+    assert.equal(sent.dispatches[0].status, 'failed')
+
+    roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers[0].stats.failed, 1)
+    assert.equal(typeof roster.peers[0].lastError.message, 'string', 'the failure reason is kept on the peer')
+    assert.match(roster.peers[0].lastError.message, /fetch failed|ECONNREFUSED/i)
+
+    await new Promise(resolve => setTimeout(resolve, 400))
+    roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers[0].stale, true, 'silence past peerStaleAfterMs marks it stale')
+    assert.equal(roster.peers[0].available, false)
+    assert.ok(roster.peers[0].seenSecondsAgo >= 0)
+
+    // A broadcast no longer wastes a POST on it, and says why.
+    await assert.rejects(
+      () => fixture.tools.get('cells_dispatch').execute({ target: 'all', prompt: 'hi', waitSeconds: 0 }, { agent }),
+      /stale: last heard/,
+    )
+
+    const removed = await fixture.tools.get('cells_peers').execute({ action: 'remove', name: 'ghost' }, {})
+    assert.equal(removed.removed, true)
+    roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers.length, 0)
+
+    // The HTTP route does the same, and admits when nothing matched.
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'dead2', callbackUrl: 'http://127.0.0.1:1/x' }),
+    })
+    const deleted = await fetch(`${base}/api/v1/peers/dead2`, { method: 'DELETE' })
+    assert.equal(deleted.status, 200)
+    assert.equal((await deleted.json()).removed, true)
+    const missing = await fetch(`${base}/api/v1/peers/dead2`, { method: 'DELETE' })
+    assert.equal(missing.status, 404)
+  } finally {
+    dispose()
+  }
+})
+
 test('a loopback bind serves localhost only and advertises nothing', async () => {
   prepareHome()
   const { apply } = await import('../index.js')

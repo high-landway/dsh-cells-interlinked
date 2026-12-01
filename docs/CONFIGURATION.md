@@ -37,6 +37,7 @@ reload of this file.
 | `dispatchAutoApply` | boolean | `true` | When a peer returns files, write them into the bound session's workspace if that file still matches the baseline it was sent. A drifted file becomes a reported conflict instead of an overwrite. `false` records the change and the diff without touching the workspace. |
 | `maxOpenDispatchesPerPeer` | number | `1` | How many dispatches one peer may have running at once, 1–10. A peer at the limit is skipped and reported, never queued. |
 | `inboxLeaseMs` | number | `60000` | How long an inbox message stays leased to the peer that pulled it. Expiry puts it back in the queue, which is what makes inbox delivery at-least-once. |
+| `peerStaleAfterMs` | number | `180000` | Silence after which a registered peer is reported `stale` and stops being `available`; broadcast dispatch skips it. Any request carrying the peer's name refreshes its clock, so a dead bridge is what actually goes stale. |
 | `maxBoardMessages` | number | `500` | Board ring size; the oldest messages are dropped. |
 | `maxPendingTasks` | number | `100` | New tasks are refused with `400` above this. |
 | `maxMessageChars` | number | `8000` | Board text cap (truncated at ingest). |
