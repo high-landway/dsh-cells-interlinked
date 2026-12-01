@@ -50,6 +50,12 @@ export const DEFAULTS = {
   registerIntervalMs: 60000,
   progress: true,
   quiet: false,
+  inbox: false,
+  consoleBind: '127.0.0.1',
+  consolePort: 8099,
+  leaseMs: 60000,
+  pollWaitSeconds: 25,
+  sse: false,
 }
 
 /**
@@ -137,6 +143,12 @@ export function optionsFromArgv(argv) {
   options.description = text('description')
   options.quiet = raw['quiet'] === true
   options.progress = raw['progress'] !== false
+  options.inbox = raw['inbox'] === true
+  options.sse = raw['sse'] === true
+  options.consoleBind = text('console-bind') ?? options.consoleBind
+  options.consolePort = Number.isFinite(number('console-port')) ? Math.trunc(number('console-port')) : options.consolePort
+  options.leaseMs = Number.isFinite(number('lease-ms')) ? Math.trunc(number('lease-ms')) : options.leaseMs
+  options.pollWaitSeconds = Number.isFinite(number('poll-wait-seconds')) ? Math.trunc(number('poll-wait-seconds')) : options.pollWaitSeconds
   return options
 }
 
@@ -215,6 +227,80 @@ export async function createBridge(options) {
   }
   const stats = { received: 0, answered: 0, failed: 0, rejected: 0, inflight: 0 }
   let modulePromise = null
+  /** The conversation this peer shows its operator, newest last. */
+  const entries = []
+
+  /**
+   * Append one line to the local conversation view.
+   * @param {'hub'|'peer'|'note'} role - who said it.
+   * @param {string} text - the text.
+   * @param {string} [id] - dispatch identifier.
+   */
+  function pushEntry(role, text, id) {
+    entries.push({ at: Date.now(), role, text: String(text ?? ''), id: id ?? null })
+    if (entries.length > 200) entries.splice(0, entries.length - 200)
+    if (!options.quiet) process.stderr.write(`[bridge ${options.name}] ${role === 'hub' ? '<<' : '>>'} ${String(text ?? '').slice(0, 200)}\n`)
+  }
+
+  /** @returns {object} the console state document. */
+  function consoleState() {
+    return { peer: options.name, mode: options.inbox ? 'inbox' : 'callback', stats, entries }
+  }
+
+  /** @returns {string} a self-contained console page. */
+  function consolePage() {
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cells bridge · ${options.name}</title>
+<style>
+  :root { color-scheme: light dark }
+  body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; background: #0f1115; color: #e6e8ee }
+  header { padding: 14px 20px; border-bottom: 1px solid #23262e; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap }
+  header b { font-size: 16px }
+  header span { color: #8b93a7; font-size: 13px }
+  main { padding: 16px 20px 40px; display: grid; gap: 10px; max-width: 900px }
+  .row { border: 1px solid #23262e; border-radius: 10px; padding: 10px 12px; background: #151821 }
+  .row.hub { border-color: #3b82f6 }
+  .row.peer { border-color: #22d3ee }
+  .who { font-size: 12px; color: #8b93a7; margin-bottom: 4px }
+  .text { white-space: pre-wrap; word-break: break-word }
+  .empty { color: #8b93a7 }
+</style></head>
+<body>
+<header><b>cells bridge · ${options.name}</b><span id="mode"></span><span id="stat"></span></header>
+<main id="log"></main>
+<script>
+  const log = document.getElementById('log')
+  const mode = document.getElementById('mode')
+  const stat = document.getElementById('stat')
+  const escape = text => text.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))
+  async function refresh() {
+    try {
+      const state = await (await fetch('/state')).json()
+      mode.textContent = state.mode === 'inbox' ? 'polls its inbox' : 'accepts callbacks'
+      stat.textContent = state.stats.answered + ' answered · ' + state.stats.failed + ' failed · ' + state.stats.inflight + ' running'
+      if (state.entries.length === 0) { log.innerHTML = '<div class="empty">waiting for the hub…</div>'; return }
+      log.innerHTML = state.entries.map(entry =>
+        '<div class="row ' + (entry.role === 'hub' ? 'hub' : 'peer') + '">' +
+        '<div class="who">' + (entry.role === 'hub' ? 'hub → this peer' : 'this peer → hub') +
+        (entry.id ? ' · ' + escape(entry.id) : '') + ' · ' + new Date(entry.at).toLocaleTimeString() + '</div>' +
+        '<div class="text">' + escape(entry.text) + '</div></div>').join('')
+    } catch { stat.textContent = 'hub unreachable?' }
+  }
+  refresh()
+  setInterval(refresh, 1500)
+</script></body></html>`
+  }
+
+  /**
+   * Send one HTML response.
+   * @param {import('node:http').ServerResponse} response - response.
+   * @param {string} html - document.
+   */
+  function sendHtml(response, html) {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(html) })
+    response.end(html)
+  }
 
   /**
    * Run the configured command with the prompt in its environment and its stdout
@@ -305,6 +391,7 @@ export async function createBridge(options) {
    */
   async function processDispatch(dispatch) {
     const prompt = String(dispatch.prompt ?? '').slice(0, options.maxPromptChars)
+    pushEntry('hub', prompt, dispatch.dispatchId)
     const progressUrl = typeof dispatch.progressUrl === 'string'
       ? dispatch.progressUrl
       : String(dispatch.replyUrl ?? '').replace(/\/result$/, '/progress')
@@ -318,11 +405,13 @@ export async function createBridge(options) {
       }
       const text = await answer(prompt, dispatch)
       stats.answered += 1
+      pushEntry('peer', text, dispatch.dispatchId)
       await reply('answered', text)
       log(`answered ${dispatch.dispatchId} (${text.length} chars)`)
     } catch (error) {
       stats.failed += 1
       const message = error instanceof Error ? error.message : String(error)
+      pushEntry('peer', `failed: ${message}`, dispatch.dispatchId)
       log(`failed ${dispatch.dispatchId}: ${message}`)
       await reply('failed', `bridge failed: ${message}`, message.slice(0, 300))
     }
@@ -330,12 +419,27 @@ export async function createBridge(options) {
 
   const server = createServer((request, response) => {
     void (async () => {
+      const path = (request.url ?? '/').split('?')[0]
       if (request.method === 'GET') {
-        sendJson(response, 200, { ok: true, name: options.name, busy: stats.inflight, stats })
+        if (path === '/' || path === '/console') {
+          sendHtml(response, consolePage())
+          return
+        }
+        if (path === '/state') {
+          sendJson(response, 200, consoleState())
+          return
+        }
+        sendJson(response, 200, { ok: true, name: options.name, mode: options.inbox ? 'inbox' : 'callback', busy: stats.inflight, stats })
         return
       }
       if (request.method !== 'POST') {
         sendJson(response, 405, { error: 'POST only' })
+        return
+      }
+      if (options.inbox) {
+        // An inbox bridge reaches out instead of listening for work; this endpoint
+        // only exists so the operator can watch the conversation.
+        sendJson(response, 405, { error: 'this bridge polls its inbox; it does not accept pushes' })
         return
       }
       let raw
@@ -384,23 +488,146 @@ export async function createBridge(options) {
     })
   })
 
+  const listenBind = options.inbox ? options.consoleBind : options.bind
+  const listenPort = options.inbox ? options.consolePort : options.port
   await new Promise((resolvePromise, rejectPromise) => {
     server.once('error', rejectPromise)
-    server.listen(options.port, options.bind, resolvePromise)
+    server.listen(listenPort, listenBind, resolvePromise)
   })
   const port = server.address().port
-  const callbackUrl = options.callback ?? `http://${primaryAddress()}:${port}${options.path}`
+  const callbackUrl = options.inbox
+    ? null
+    : options.callback ?? `http://${primaryAddress()}:${port}${options.path}`
+  const consoleUrl = `http://127.0.0.1:${port}/`
 
+  let stopped = false
   let timer = null
+  let hint = false
+  let inboxAbort = null
+  let sseAbort = null
+  let backoff = null
+
+  /** @returns {Promise<void>} resolves after the backoff, or immediately once stopped. */
+  const sleepBackoff = async () => {
+    await new Promise(resolvePromise => {
+      backoff = setTimeout(resolvePromise, 1500)
+      backoff.unref?.()
+    })
+    if (backoff !== null) clearTimeout(backoff)
+    backoff = null
+  }
+
+  /**
+   * Take the next inbox message, long-polling unless the event stream already
+   * hinted that something is waiting.
+   * @returns {Promise<object | null>} the dispatch, or null.
+   */
+  async function takeNext() {
+    const wait = hint ? 0 : options.pollWaitSeconds
+    hint = false
+    inboxAbort = new AbortController()
+    try {
+      const url = `${options.hub}/api/v1/inbox?peer=${encodeURIComponent(options.name)}&wait=${wait}&lease=${options.leaseMs}`
+      const response = await fetch(url, { signal: inboxAbort.signal })
+      if (!response.ok) throw new Error(`inbox responded ${response.status}`)
+      const data = await response.json()
+      return data?.message ?? null
+    } finally {
+      inboxAbort = null
+    }
+  }
+
+  /** Answer inbox messages forever. */
+  async function pollLoop() {
+    while (!stopped) {
+      try {
+        const message = await takeNext()
+        if (message === null) {
+          // A zero-second wait means "asked and nothing was there"; pause so an
+          // idle bridge does not spin.
+          await new Promise(resolvePromise => setTimeout(resolvePromise, 200).unref?.())
+          continue
+        }
+        stats.received += 1
+        stats.inflight += 1
+        await processDispatch({
+          dispatchId: message.id,
+          prompt: message.prompt,
+          from: message.from,
+          replyUrl: `${options.hub}/api/v1/dispatches/${message.id}/result`,
+          progressUrl: `${options.hub}/api/v1/dispatches/${message.id}/progress`,
+        })
+      } catch (error) {
+        if (stopped) break
+        if (error instanceof Error && error.name === 'AbortError') continue
+        log(`inbox poll failed: ${error instanceof Error ? error.message : String(error)}`)
+        await sleepBackoff()
+      } finally {
+        if (stats.inflight > 0) stats.inflight -= 1
+      }
+    }
+  }
+
+  /**
+   * Follow the hub's event stream only to shorten the wait: a queue event for
+   * this peer aborts the pending long poll, so delivery is immediate when the
+   * stream works and still reliable when it does not.
+   */
+  async function sseLoop() {
+    while (!stopped) {
+      try {
+        sseAbort = new AbortController()
+        const response = await fetch(`${options.hub}/api/v1/events?since=0`, { signal: sseAbort.signal })
+        if (!response.ok || response.body === null) throw new Error(`events responded ${response.status}`)
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        while (!stopped) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          let boundary = buffer.indexOf('\n\n')
+          while (boundary >= 0) {
+            const chunk = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + 2)
+            const dataLine = chunk.split('\n').find(line => line.startsWith('data:'))
+            if (dataLine !== undefined) {
+              try {
+                const event = JSON.parse(dataLine.slice(5).trim())
+                const target = event?.data?.peerName
+                if (event?.type === 'dispatch' && target === options.name && (event.data.status === 'queued' || event.data.status === 'sent')) {
+                  hint = true
+                  inboxAbort?.abort()
+                }
+              } catch {
+                // Ignore a malformed frame; the next poll still works.
+              }
+            }
+            boundary = buffer.indexOf('\n\n')
+          }
+        }
+      } catch (error) {
+        if (stopped) break
+        if (error instanceof Error && error.name === 'AbortError') break
+        log(`event stream ended: ${error instanceof Error ? error.message : String(error)}`)
+        await sleepBackoff()
+      } finally {
+        sseAbort = null
+      }
+    }
+  }
+
   const register = async () => {
     const body = {
       name: options.name,
-      callbackUrl,
       capabilities: options.capabilities,
       description: options.description,
+      ...(callbackUrl === null ? {} : { callbackUrl }),
     }
     const ok = await postJson(`${options.hub}/api/v1/peers`, body, { token: options.token })
-    log(ok ? `registered with ${options.hub} as ${options.name} (${callbackUrl})` : `could not register with ${options.hub}`)
+    log(ok
+      ? `registered with ${options.hub} as ${options.name} (${callbackUrl === null ? 'inbox delivery' : callbackUrl})`
+      : `could not register with ${options.hub}`)
   }
   const ready = register()
   if (options.registerIntervalMs > 0) {
@@ -410,13 +637,23 @@ export async function createBridge(options) {
     timer.unref?.()
   }
 
+  const loops = []
+  if (options.inbox) loops.push(pollLoop())
+  if (options.sse) loops.push(sseLoop())
+
   const close = async () => {
+    stopped = true
     if (timer !== null) clearInterval(timer)
     timer = null
+    if (backoff !== null) clearTimeout(backoff)
+    backoff = null
+    inboxAbort?.abort()
+    sseAbort?.abort()
+    await Promise.allSettled(loops)
     await new Promise(resolvePromise => server.close(() => resolvePromise()))
   }
 
-  return { port, callbackUrl, ready, stats: () => ({ ...stats }), close }
+  return { port, callbackUrl, consoleUrl, ready, stats: () => ({ ...stats }), entries: () => [...entries], close }
 }
 
 /**
@@ -432,11 +669,16 @@ export async function main(argv) {
     process.exitCode = 2
     return
   }
-  if (options.token.length === 0) {
+  if (options.token.length === 0 && !options.inbox) {
     process.stderr.write('[bridge] WARNING: no --token. Any host that can reach this port can spend your API quota.\n')
   }
   const bridge = await createBridge(options)
-  process.stderr.write(`[bridge ${options.name}] listening on ${options.callbackUrl}\n`)
+  process.stderr.write(
+    options.inbox
+      ? `[bridge ${options.name}] polling the inbox of ${options.hub}${options.sse ? ' (event stream on)' : ''}\n`
+      : `[bridge ${options.name}] listening on ${bridge.callbackUrl}\n`,
+  )
+  process.stderr.write(`[bridge ${options.name}] console: ${bridge.consoleUrl}\n`)
   const stop = () => {
     void bridge.close().then(() => process.exit(0))
   }

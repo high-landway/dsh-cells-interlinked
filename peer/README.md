@@ -18,6 +18,53 @@ node discover.mjs --seconds 6 --json
 node discover.mjs --url http://192.168.1.5:45871
 ```
 
+## Be answerable from behind a NAT: inbox mode
+
+A bridge that listens for callbacks needs a reachable port. When the peer machine
+is behind NAT or a firewall — or when you simply do not want to open one — let the
+peer pull instead:
+
+```bash
+node bridge.mjs --inbox \
+  --hub http://192.168.1.5:45871 \
+  --name gpt \
+  --capabilities summarize \
+  --exec "node adapters/openai.mjs"
+```
+
+It registers **without** a callback URL, so the hub puts work in that peer's
+inbox; the bridge long-polls `GET /api/v1/inbox` (25 s per request), answers with
+the same command contract, and posts the result back. Add `--sse` to also follow
+the hub's event stream, which aborts the pending long poll the instant something
+is queued for this peer.
+
+Delivery is **at least once**: each message is leased (default 60 s) to whoever
+pulled it. If the bridge dies mid-answer, the lease expires and the hub hands the
+message out again. Posting the same answer twice is harmless — the reply route is
+idempotent.
+
+### The local console
+
+Both modes serve a console page, so the operator can see the conversation
+instead of a black box:
+
+```
+http://127.0.0.1:8099/        the conversation: hub → peer, peer → hub
+http://127.0.0.1:8099/state   the same as JSON for scripting
+http://127.0.0.1:8099/health  counters (callback mode)
+```
+
+In inbox mode the page is the *only* local surface — nothing accepts pushed work:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--inbox` | off | Pull mode: no callback URL, no inbound dispatch handling. |
+| `--sse` | off | also follow `/api/v1/events` to shorten the wait. |
+| `--console-port` | `8099` | Where the console listens in inbox mode. |
+| `--console-bind` | `127.0.0.1` | Keep it local unless you want others to watch. |
+| `--lease-ms` | `60000` | Requested lease on each pulled message. |
+| `--poll-wait-seconds` | `25` | Long-poll window per request. |
+
 ## Be answerable for a hub
 
 A hub only dispatches to a URL it can POST to. The bridge is that URL: it

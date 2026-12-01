@@ -148,6 +148,16 @@ node peer/bridge.mjs --hub http://192.168.1.5:45871 --name gpt \
 
 桥会开回调端口、注册到枢纽（于是出现在 `cells_peers` 里）、把派发变成一次模型调用，再通过 `progressUrl` 上报进度、通过 `replyUrl` 回传答案。适配器覆盖 OpenAI 兼容（含 DeepSeek）、Anthropic、Gemini，也可以用 `--exec "claude -p ..."` 或 `--exec-module` 接任何推理循环。细节见 [peer/README.md](peer/README.md)。
 
+**客端在 NAT/防火墙后面、或根本不想开端口？** 用收件箱模式：客端只注册名字、不登记回调地址，然后主动来取件。
+
+```bash
+node peer/bridge.mjs --inbox --hub http://192.168.1.5:45871 --name gpt \
+  --capabilities summarize --exec "node peer/adapters/openai.mjs"
+# 打开它打印的本地页面就能看到"主端消息 / 模型回复"的会话
+```
+
+投递是**至少一次**：消息带租约（默认 60 秒）交给取件方，没答完租约到期就重新入队，所以客端中途崩了不会把任务吞掉。客端也可以订阅 `/api/v1/events` 让投递更即时，但长轮询才是可靠路径。
+
 ## 安全边界
 
 **本插件默认不鉴权**，这是有意的取舍：任何能连到该端口的主机都能提交任务、写公告板、查询能力。请只在可信局域网启用，不要把端口暴露到公网。

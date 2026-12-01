@@ -150,6 +150,27 @@ with the reasons attached.
 
 ## Reverse dispatch: one call can wait
 
+A dispatch reaches a peer one of two ways, and the choice is the peer's, made
+once at registration:
+
+```
+callbackUrl given  → the hub POSTs it; the peer answers at the reply URL
+callbackUrl absent → the hub queues it in that peer's inbox; the peer pulls
+```
+
+Inbox delivery exists because a peer behind NAT, behind a firewall, or made of
+nothing but an API key has no port to receive on. The queue is a dispatch with
+`delivery: 'inbox'` and status `queued`; `GET /api/v1/inbox` leases the oldest
+one to the caller and records `leasedUntil`. Nothing else changes: the answer
+still arrives through the same `result` route, the same wake-up rule applies, and
+the same per-peer limit counts it, because `isOpen()` treats `queued` and `sent`
+alike.
+
+The lease is the at-least-once guarantee: a message whose lease expires is handed
+out again, so a peer that died mid-work does not swallow the task. A duplicate
+delivery is therefore possible and harmless — the answer route is idempotent
+(`duplicate: true`).
+
 `cells_dispatch` posts to each peer's callback, then — when `waitSeconds` is
 above zero — registers a waiter on every dispatch that is still open
 (`store.waitDispatch`). That is what turns "fire and forget" into a collaboration

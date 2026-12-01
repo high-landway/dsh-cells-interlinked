@@ -31,7 +31,7 @@ async function waitUntil(predicate, timeoutMs = 8000) {
  * @returns {Promise<{ url: string, state: object, close: () => void }>} the hub.
  */
 async function startHub() {
-  const state = { registrations: [], progress: [], results: [] }
+  const state = { registrations: [], progress: [], results: [], inbox: [] }
   const server = createServer((request, response) => {
     let raw = ''
     request.on('data', chunk => {
@@ -51,6 +51,13 @@ async function startHub() {
         state.progress.push({ id: progress[1], body })
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end('{"dispatch":{}}')
+        return
+      }
+      if (url.startsWith('/api/v1/inbox')) {
+        const message = state.inbox.shift() ?? null
+        state.inboxPolls = (state.inboxPolls ?? 0) + 1
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ message }))
         return
       }
       const result = /^\/api\/v1\/dispatches\/([^/]+)\/result$/.exec(url)
@@ -155,8 +162,7 @@ test('the command hook answers a dispatch and reports back to the hub', async ()
   }
 })
 
-test('the module hook answers, and a failure is reported as failed', async () => {
-  const hub = await startHub()
+test('the module hook answers, and a failure is reported as failed', async () => {  const hub = await startHub()
   const bridge = await createBridge({
     ...DEFAULTS,
     name: 'module-peer',
@@ -188,6 +194,63 @@ test('the module hook answers, and a failure is reported as failed', async () =>
     assert.match(hub.state.results[1].body.answer, /bridge failed: fixture asked to fail/)
     assert.equal(bridge.stats().answered, 1)
     assert.equal(bridge.stats().failed, 1)
+  } finally {
+    await bridge.close()
+    hub.close()
+  }
+})
+
+test('inbox mode pulls messages without any inbound port, and shows them in a local console', async () => {
+  const hub = await startHub()
+  hub.state.inbox.push({
+    id: 'm-1',
+    prompt: 'hello inbox mode',
+    from: { name: 'main agent' },
+    status: 'queued',
+  })
+  const bridge = await createBridge({
+    ...DEFAULTS,
+    name: 'pull-peer',
+    inbox: true,
+    consoleBind: '127.0.0.1',
+    consolePort: 0,
+    hub: hub.url,
+    token: '',
+    execModule: 'test/fixtures/respond.mjs',
+    pollWaitSeconds: 0,
+    leaseMs: 30000,
+    registerIntervalMs: 0,
+    quiet: true,
+    progress: false,
+  })
+  try {
+    await bridge.ready
+    assert.ok(await waitUntil(() => hub.state.registrations.length === 1), 'the inbox peer registered itself')
+    assert.equal(hub.state.registrations[0].callbackUrl, undefined, 'an inbox peer registers without a callback URL')
+
+    assert.ok(await waitUntil(() => hub.state.results.length === 1), 'the answer reached the hub')
+    assert.equal(hub.state.results[0].body.status, 'answered')
+    assert.equal(hub.state.results[0].body.answer, 'MODULE:hello inbox mode')
+    assert.ok((hub.state.inboxPolls ?? 0) >= 1, 'the bridge polled the inbox')
+
+    const consoleState = await (await fetch(`http://127.0.0.1:${bridge.port}/state`)).json()
+    assert.equal(consoleState.mode, 'inbox')
+    assert.ok(consoleState.entries.length >= 2, 'the exchange is visible locally')
+    assert.equal(consoleState.entries[0].role, 'hub')
+    assert.equal(consoleState.entries[0].text, 'hello inbox mode')
+    assert.equal(consoleState.entries[1].role, 'peer')
+    assert.equal(consoleState.entries[1].text, 'MODULE:hello inbox mode')
+
+    const page = await (await fetch(`http://127.0.0.1:${bridge.port}/`)).text()
+    assert.match(page, /cells bridge/)
+    assert.match(page, /\/state/)
+
+    const push = await fetch(`http://127.0.0.1:${bridge.port}${'/dispatch'}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'dsh-cells-interlinked-dispatch', v: 1, prompt: 'x' }),
+    })
+    assert.equal(push.status, 405, 'an inbox bridge refuses pushed work instead of racing its own poll')
   } finally {
     await bridge.close()
     hub.close()

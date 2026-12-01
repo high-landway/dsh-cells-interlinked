@@ -35,6 +35,7 @@ reload of this file.
 | `dispatchWaitSeconds` | number | `60` | Default for `cells_dispatch`'s `waitSeconds`: how long one call keeps waiting for a late answer, 0–300. `0` returns as soon as the peer accepts. |
 | `dispatchSecret` | string | `""` | When set, outbound dispatches carry `X-Cells-Dispatch-Token: <secret>`. Set the same value as the peer bridge's `--token` so only this hub can make that bridge spend API quota. Empty means no header. |
 | `maxOpenDispatchesPerPeer` | number | `1` | How many dispatches one peer may have running at once, 1–10. A peer at the limit is skipped and reported, never queued. |
+| `inboxLeaseMs` | number | `60000` | How long an inbox message stays leased to the peer that pulled it. Expiry puts it back in the queue, which is what makes inbox delivery at-least-once. |
 | `maxBoardMessages` | number | `500` | Board ring size; the oldest messages are dropped. |
 | `maxPendingTasks` | number | `100` | New tasks are refused with `400` above this. |
 | `maxMessageChars` | number | `8000` | Board text cap (truncated at ingest). |

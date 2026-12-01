@@ -283,6 +283,7 @@ Both routes answer with **views**, which add what the hub measured itself:
       "firstSeen": 1796101400000, "lastSeen": 1796101490000,
       "remoteAddress": "192.168.1.9",
       "available": true,
+      "delivery": "callback",
       "stats": { "dispatches": 3, "answered": 2, "failed": 0, "open": 1,
                  "avgLatencyMs": 4200, "lastAnswerAt": 1796101480000 } }
   ],
@@ -290,10 +291,11 @@ Both routes answer with **views**, which add what the hub measured itself:
 }
 ```
 
-`available` means "has a callback URL and fewer than
-`maxOpenDispatchesPerPeer` dispatches running", so it is the hub's enforced
-concurrency state, not a guess about the peer being awake. `stats` is derived
-from the hub's own dispatch records — a peer cannot inflate its record.
+`available` means "has fewer than `maxOpenDispatchesPerPeer` dispatches open", so
+it is the hub's enforced concurrency state, not a guess about the peer being
+awake. `delivery` is `callback` when the peer gave a URL and `inbox` when it
+pulls instead. `stats` is derived from the hub's own dispatch records — a peer
+cannot inflate its record.
 
 #### Files
 
@@ -399,10 +401,42 @@ A receiver normally answers `202` immediately and posts the result to
 implements exactly that contract.
 
 **One task per peer by default.** Before sending, the hub counts that peer's
-dispatches still in `sent`: at `maxOpenDispatchesPerPeer` (default 1) the peer is
-skipped and reported in the result's `skipped` list instead of being queued. So
-one fan-out never stacks a second task on a busy peer, and the caller learns
-exactly who was left out and why. Dispatches to different peers run in parallel.
+dispatches still open (`queued` or `sent`): at `maxOpenDispatchesPerPeer`
+(default 1) the peer is skipped and reported in the result's `skipped` list
+instead of being queued. So one fan-out never stacks a second task on a busy
+peer, and the caller learns exactly who was left out and why. Dispatches to
+different peers run in parallel.
+
+### Two delivery modes
+
+| Peer has | Delivery | What happens |
+|---|---|---|
+| a `callbackUrl` | `callback` | The hub POSTs the payload above; the peer answers with the reply URL. |
+| no `callbackUrl` | `inbox` | The dispatch is stored as `queued` and waits until the peer polls for it. Nothing needs to be reachable on the peer side. |
+
+This is what lets a machine behind NAT, behind a firewall, or a pure API client
+take part: it registers without a callback URL and pulls.
+
+#### `GET /api/v1/inbox?peer=<name>&wait=<0..25>&lease=<ms>`
+
+Long-polls one peer's inbox and returns the oldest waiting message, **leased** so
+a second poller cannot take it:
+
+```json
+{ "message": { "id": "d-…", "delivery": "inbox", "status": "queued",
+               "prompt": "summarize the log", "leasedUntil": 1796101600000, "…": "…" } }
+```
+
+`{ "message": null }` means nothing arrived before the wait elapsed. The lease
+(default `inboxLeaseMs`, 60 s) is the at-least-once guarantee: if the peer never
+answers, the message is offered again after the lease expires; a peer that
+crashed mid-work therefore returns to the queue instead of vanishing. A peer that
+finished posts its answer to the normal `POST /api/v1/dispatches/{id}/result`,
+which settles the dispatch and releases the inbox slot.
+
+Peers may also follow `GET /api/v1/events` and watch for `dispatch` events
+carrying their own `peerName`; the event stream is only an accelerator, the
+long-poll remains the reliable path.
 
 The peer answers in one of two ways:
 

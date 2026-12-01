@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] — 2026-12-01
+
+Peers that cannot be reached can still take part.
+
+### Added
+
+- **Inbox delivery.** A peer may register without a `callbackUrl`; work is then
+  queued for it instead of POSTed. `GET /api/v1/inbox?peer=&wait=&lease=`
+  long-polls one message and returns it **leased**, so a NAT-bound, firewall-bound,
+  or API-only peer never needs an inbound port.
+- **At-least-once with a lease.** A message whose lease (`inboxLeaseMs`, default
+  60 s) expires is offered again, so a peer that dies mid-answer loses nothing.
+  Answering twice is harmless: the reply route reports `duplicate: true`.
+- **`bridge.mjs --inbox`.** Pull mode for the peer bridge: no listener for work,
+  long-poll the inbox, answer with the same command contract. `--sse` additionally
+  follows the hub's event stream, aborting the pending long-poll the instant
+  something is queued for that peer.
+- **A local console for the peer.** Both bridge modes serve a self-contained page
+  at `http://127.0.0.1:<port>/` showing the exchange — hub → peer, peer → hub —
+  plus `/state` as JSON and `/health` counters. This is the "conversation view"
+  on the peer side: no plugin or client UI can be injected from the hub, so the
+  peer renders its own.
+
+### Changed
+
+- `cells_dispatch` no longer excludes peers without a callback URL; they are
+  dispatched to through their inbox.
+- Peer views report `delivery: "callback" | "inbox"`, and `available` counts
+  queued dispatches as open.
+- `isOpen()` treats a dispatch as open while it is `queued` or `sent`, which is
+  what lets progress, results, and the per-peer limit work in both modes.
+
 ## [1.4.0] — 2026-12-01
 
 Peers that can actually answer: the bridge.

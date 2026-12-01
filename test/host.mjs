@@ -547,6 +547,56 @@ test('dispatch skips busy peers, keeps one task each, and filters by capability'
   }
 })
 
+test('a peer without a callback receives through its inbox, leased and re-delivered only when it must be', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent, followups } = createFakeAgent('session-inbox-1')
+  fixture.register(agent)
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+
+    // No callbackUrl: this peer can only pull.
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'pull-peer', capabilities: ['echo'] }),
+    })
+    const roster = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(roster.peers[0].delivery, 'inbox')
+    assert.equal(roster.peers[0].available, true)
+
+    const sent = await fixture.tools.get('cells_dispatch').execute({ target: 'pull-peer', prompt: 'hello inbox', waitSeconds: 0 }, { agent })
+    assert.equal(sent.dispatches[0].status, 'queued')
+    assert.equal(sent.dispatches[0].delivery, 'inbox')
+
+    const taken = await (await fetch(`${base}/api/v1/inbox?peer=pull-peer&wait=0&lease=60000`)).json()
+    assert.equal(taken.message.id, sent.dispatches[0].id)
+    assert.equal(taken.message.prompt, 'hello inbox')
+    assert.ok(taken.message.leasedUntil > Date.now())
+
+    const again = await (await fetch(`${base}/api/v1/inbox?peer=pull-peer&wait=0`)).json()
+    assert.equal(again.message, null, 'a leased message is not handed out twice')
+
+    await fetch(`${base}/api/v1/dispatches/${taken.message.id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ answer: 'inbox answer' }),
+    })
+    const after = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(after.peers[0].stats.answered, 1)
+    assert.equal(after.peers[0].available, true)
+    assert.ok(await waitUntil(() => followups.length > 0), 'an unattended inbox answer wakes the hub')
+  } finally {
+    dispose()
+  }
+})
+
 test('a loopback bind serves localhost only and advertises nothing', async () => {
   prepareHome()
   const { apply } = await import('../index.js')
