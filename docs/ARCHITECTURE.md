@@ -86,6 +86,36 @@ Three rules follow from this shape:
    `<<<PEER CONTENT … PEER CONTENT>>>` with an explicit note that it must not
    widen permissions.
 
+## Attribution: who changed what
+
+Files are exchanged through the store, but a file is only useful if the hub can
+say *which peer changed which lines*. That is `lib/changes.js`, and it works by
+construction rather than by trusting the peer:
+
+```
+dispatch created ──▶ baseFiles = files handed out (baseline, with sha256)
+peer returns file ──▶ normalize path ──▶ diff(baseline, returned) ──▶ record
+                                       └─▶ apply only if the workspace copy
+                                           still hashes to the baseline
+```
+
+Three decisions make it honest:
+
+1. **The hub computes the diff.** `lib/diff.js` trims the common prefix and
+   suffix, aligns a bounded middle with an LCS table, and collapses anything
+   larger into one replaced block. A peer cannot inflate or hide its change.
+2. **The baseline is what was sent.** Change attribution needs a path; a shared
+   file records its workspace-relative path, the dispatch carries it to the peer,
+   and the peer echoes it back on upload. Without a baseline file, any returned
+   path is treated as a new file, which conflicts if the workspace already has it.
+3. **Applying is optimistic.** A write happens only when the workspace copy still
+   matches the baseline. Drift becomes a `conflict` record with a reason, never a
+   silent overwrite — the failure mode that ruins multi-model editing.
+
+Change records are bounded (200), persisted with the rest of the state, and
+published as `change` events, so the hub agent, the board, and an SSE subscriber
+all see the same attribution.
+
 ## Files, progress, and the event stream
 
 Files move in three directions, always through the hub's content-addressed store:
@@ -235,6 +265,9 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
 9. A peer never holds more than `maxOpenDispatchesPerPeer` dispatches: selection
    skips and reports a busy peer instead of queueing a second task, and the
    peers view's `available` flag is that same count (`test/host.mjs`).
+10. A peer's change is attributed by the hub, never self-reported: the returned
+    bytes are diffed against the baseline the hub handed out, and the workspace
+    is written only when that baseline still holds (`test/host.mjs`).
 
 ## Where to extend
 

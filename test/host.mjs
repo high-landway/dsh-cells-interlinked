@@ -152,6 +152,7 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
     assert.deepEqual([...tools.keys()].sort(), [
       'cells_bind',
       'cells_board',
+      'cells_changes',
       'cells_dispatch',
       'cells_files',
       'cells_peers',
@@ -660,6 +661,97 @@ test('a dispatch carries files out and brings produced files back', async () => 
 
     const bytes = await (await fetch(`${base}/api/v1/files/${produced.file.id}`)).text()
     assert.equal(bytes, 'test("x", () => {})')
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
+test('a returned file is attributed to its peer and applied optimistically', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const workspace = mkdtempSync(join(tmpdir(), 'cells-changes-'))
+  const { agent } = createFakeAgent('session-changes-1', workspace)
+  fixture.register(agent)
+  const received = []
+  const peer = await startPeer(body => {
+    received.push(body)
+    return { status: 202, body: '' }
+  })
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'coder', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`, capabilities: ['code'] }),
+    })
+
+    mkdirSync(join(workspace, 'src'), { recursive: true })
+    writeFileSync(join(workspace, 'src', 'app.ts'), 'export const a = 1\nexport const b = 2\n')
+    const shared = await fixture.tools.get('cells_files').execute({ action: 'share', path: 'src/app.ts' }, { agent })
+    assert.equal(shared.file.path, 'src/app.ts', 'a shared file remembers where it came from')
+
+    const sent = await fixture.tools.get('cells_dispatch').execute({ target: 'coder', prompt: 'add c', files: [shared.file.id], waitSeconds: 0 }, { agent })
+    assert.equal(received.length, 1)
+    assert.equal(received[0].files[0].path, 'src/app.ts', 'the payload tells the peer which workspace path it is editing')
+
+    const returned = await (await fetch(`${base}/api/v1/files?name=src/app.ts&path=src/app.ts&dispatchId=${sent.dispatches[0].id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'export const a = 1\nexport const b = 2\nexport const c = 3\n',
+    })).json()
+    const settled = await (await fetch(`${base}/api/v1/dispatches/${sent.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ answer: 'added c', files: [returned.file.id] }),
+    })).json()
+
+    assert.equal(settled.change.peerName, 'coder')
+    assert.equal(settled.change.files[0].status, 'applied', JSON.stringify(settled.change.files[0]))
+    assert.equal(settled.change.files[0].action, 'modify')
+    assert.equal(settled.change.files[0].added, 1)
+    assert.equal(settled.change.files[0].removed, 0)
+    assert.match(settled.change.files[0].diff, /^\+export const c = 3$/m)
+    assert.equal(
+      readFileSync(join(workspace, 'src', 'app.ts'), 'utf8'),
+      'export const a = 1\nexport const b = 2\nexport const c = 3\n',
+      'the peer change landed in the workspace',
+    )
+
+    const log = await fixture.tools.get('cells_changes').execute({}, {})
+    assert.equal(log.changes.length, 1)
+    assert.equal(log.changes[0].peerName, 'coder')
+    assert.equal(log.changes[0].dispatchId, sent.dispatches[0].id)
+
+    // The workspace drifts after the next dispatch, so the returned file must be refused.
+    writeFileSync(join(workspace, 'src', 'app.ts'), 'export const a = 99\n')
+    const shared2 = await fixture.tools.get('cells_files').execute({ action: 'share', path: 'src/app.ts' }, { agent })
+    const sent2 = await fixture.tools.get('cells_dispatch').execute({ target: 'coder', prompt: 'again', files: [shared2.file.id], waitSeconds: 0 }, { agent })
+    writeFileSync(join(workspace, 'src', 'app.ts'), 'export const a = 100\n')
+    const returned2 = await (await fetch(`${base}/api/v1/files?name=src/app.ts&path=src/app.ts&dispatchId=${sent2.dispatches[0].id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'export const a = 1\n',
+    })).json()
+    const settled2 = await (await fetch(`${base}/api/v1/dispatches/${sent2.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ answer: 'reverted a', files: [returned2.file.id] }),
+    })).json()
+
+    assert.equal(settled2.change.files[0].status, 'conflict')
+    assert.match(settled2.change.files[0].reason, /changed in the workspace since this dispatch/)
+    assert.equal(readFileSync(join(workspace, 'src', 'app.ts'), 'utf8'), 'export const a = 100\n', 'a conflict never overwrites local work')
+
+    const after = await fixture.tools.get('cells_changes').execute({ full: true }, {})
+    assert.equal(after.changes.length, 2)
+    assert.equal(after.changes[1].summary.conflicts, 1)
   } finally {
     peer.close()
     dispose()

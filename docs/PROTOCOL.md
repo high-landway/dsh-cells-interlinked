@@ -406,6 +406,26 @@ them. A receiver that produces files uploads them with
 Those files show up on the dispatch in the hub's progress board, and the hub agent
 can materialise them with `cells_files(action: "take")`.
 
+### Attribution
+
+Every file a peer returns is attributed to that peer and to that dispatch, and the
+hub computes the diff itself — the peer only supplies bytes:
+
+| Field | Meaning |
+|---|---|
+| `path` | The workspace-relative path the file stands for. The hub sends it in `files[]`, and the peer sends it back on upload (`?path=`), so both sides agree on the target. |
+| baseline | The file the hub handed out for that path. It is what the returned bytes are compared with. |
+| `status` | `applied` (written to the workspace), `conflict` (refused, with `reason`), `recorded` (not applied), `rejected` (unsafe path or missing bytes). |
+| `added` / `removed` | Line counts from the hub's unified diff. |
+| `diff` | The unified diff, capped at 20 000 characters per file. |
+
+Applying is optimistic: the file is written only when the workspace copy still
+matches the baseline. Any drift becomes a reported `conflict` instead of a silent
+overwrite, and the record says which peer's change it was.
+
+`GET /api/v1/changes?limit=&dispatchId=` returns those records; the hub agent reads
+the same data through `cells_changes`, optionally with the full diff text.
+
 with header `X-Cells-Dispatch: <dispatchId>` and a timeout of
 `dispatchTimeoutMs` (default 15 s, clamped 1–60 s). When the hub's
 `dispatchSecret` is set, the request also carries

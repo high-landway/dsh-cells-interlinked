@@ -107,6 +107,12 @@ Uploads are capped by `--max-upload-bytes` (default 25 MiB, matching the hub's
 `maxFileBytes`). Produced files are attached to the result, so the hub agent sees
 them on the dispatch board and can pull them into its workspace.
 
+**Paths are preserved in both directions.** A file the hub sends carries its
+workspace-relative path (`src/app.ts`), so it lands at
+`inbox/<dispatchId>/src/app.ts`; everything the command writes under
+`outbox/<dispatchId>/` is uploaded with the same relative path, which is how the
+hub attributes each change back to a workspace file.
+
 ### The command contract
 
 There is no protocol to learn: the prompt arrives in **`CELLS_PROMPT`**, the

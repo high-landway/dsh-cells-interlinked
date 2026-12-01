@@ -158,7 +158,9 @@ node peer/bridge.mjs --inbox --hub http://192.168.1.5:45871 --name gpt \
 
 投递是**至少一次**：消息带租约（默认 60 秒）交给取件方，没答完租约到期就重新入队，所以客端中途崩了不会把任务吞掉。客端也可以订阅 `/api/v1/events` 让投递更即时，但长轮询才是可靠路径。
 
-**派发可以携带文件，产出也能收回来。** 枢纽侧先 `cells_files(action:"share")` 把源文件放进文件库，再 `cells_dispatch(files:[id], …)` 随任务送过去；客端加 `--workdir` 后，文件落在 `inbox/<dispatchId>/`，它写进 `outbox/<dispatchId>/` 的东西会被自动回传并挂在这条派发上（`cells_files(action:"take")` 可以落回主 agent 的工作区）。这才是"多模型真的产出代码"，而不是传一段很长的文本。
+**派发可以携带文件，产出也能收回来，并且知道是谁改的。** 枢纽侧先 `cells_files(action:"share")` 把源文件放进文件库（会记住它的工作区相对路径），再 `cells_dispatch(files:[id], …)` 随任务送过去；客端加 `--workdir` 后，文件落在 `inbox/<dispatchId>/`（保留子目录），它写进 `outbox/<dispatchId>/` 的东西会被自动回传并挂在这条派发上。
+
+回来的文件会被**按对端归档**：`cells_changes` 给出每个文件的路径、`+新增/-删除` 行数、是否写进工作区、以及统一 diff。写入是**乐观**的——只有工作区里那个文件自基线以来没变过才落盘，变过就记为 `conflict` 并说明原因，绝不静默覆盖你或别的模型的改动。
 
 ## 安全边界
 

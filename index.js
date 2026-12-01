@@ -21,6 +21,7 @@ import { createCollab } from './lib/collab.js'
 import { registerTools } from './lib/tools.js'
 import { createEvents } from './lib/events.js'
 import { createBlobStore } from './lib/files.js'
+import { createChanges } from './lib/changes.js'
 import { VERSION } from './lib/version.js'
 import { hostName, lanAddresses } from './lib/net.js'
 
@@ -129,6 +130,16 @@ export function apply(ctx, rowConfig) {
     return typeof fromHeader === 'string' && fromHeader.length > 0 ? fromHeader : null
   }
 
+  // Changes a peer hands back are attributed and applied against the workspace of
+  // whoever is bound as the hub, which is the tree the whole collaboration targets.
+  const changes = createChanges({
+    store,
+    blobs,
+    config,
+    log,
+    workspaceRoot: () => workspaceOf({ agent: hub.resolve() }),
+  })
+
   let httpApi
   let discoverySvc
 
@@ -198,7 +209,7 @@ export function apply(ctx, rowConfig) {
       discovery: discoverySvc?.snapshot?.() ?? { started: false, error: 'not started', port: config.discoveryPort },
       hub: { bound: binding.bound, live: binding.live },
       authentication: 'none',
-      counts: { board: counters.board, tasks: counters.tasks, peers: counters.peers, dispatches: counters.dispatches, files: counters.files },
+      counts: { board: counters.board, tasks: counters.tasks, peers: counters.peers, dispatches: counters.dispatches, files: counters.files, changes: counters.changes },
       tools: mcp.descriptor(),
       guide: {
         mcp: 'POST JSON-RPC 2.0 to the mcp URL with Accept: application/json, text/event-stream.',
@@ -223,7 +234,7 @@ export function apply(ctx, rowConfig) {
     return { ...outcome, taskId: next.id }
   }
 
-  const collab = createCollab({ store, hub, config, log, describe, pump, blobs })
+  const collab = createCollab({ store, hub, config, log, describe, pump, blobs, changes })
   const mcp = createMcp({ collab, config, describe })
   httpApi = createHttpApi({ config, collab, mcp, events, describe, log })
   discoverySvc = createDiscovery({ config, log, facts })

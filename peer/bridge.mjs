@@ -24,7 +24,7 @@ import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, hostname } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 /** Payload discriminator the hub sends. */
@@ -397,18 +397,6 @@ export async function createBridge(options) {
    * @param {object} dispatch - the dispatch payload.
    */
   /**
-   * Reduce a peer-supplied name to one safe path segment.
-   * @param {unknown} value - candidate.
-   * @returns {string} the safe name.
-   */
-  function safeFileName(value) {
-    const text = String(value ?? 'file')
-    const segment = text.split(/[\\/]/).pop() ?? 'file'
-    const cleaned = segment.replace(/[\u0000-\u001f<>:"|?*]+/g, ' ').replace(/^[.\s]+/, '').trim().slice(0, 120)
-    return cleaned.length > 0 ? cleaned : 'file'
-  }
-
-  /**
    * Prepare the per-dispatch inbox and outbox directories when --workdir is set.
    * @param {string} dispatchId - dispatch identifier.
    * @returns {{ inbox: string, outbox: string }} the directories.
@@ -424,40 +412,76 @@ export async function createBridge(options) {
   }
 
   /**
-   * Download the files the hub attached to a dispatch.
+   * Normalize a hub-supplied path into a safe relative path below a root.
+   * @param {unknown} value - candidate.
+   * @returns {string | null} the relative path, or null when unsafe.
+   */
+  function safeRelative(value) {
+    const raw = String(value ?? '').replace(/\\/g, '/').trim()
+    if (raw.length === 0) return null
+    const parts = raw.split('/').filter(part => part.length > 0 && part !== '.')
+    if (parts.length === 0 || parts.some(part => part === '..')) return null
+    return parts.map(part => part.replace(/[\u0000-\u001f<>:"|?*]/g, ' ').trim()).filter(Boolean).join('/')
+  }
+
+  /**
+   * Download the files the hub attached to a dispatch, preserving relative paths.
    * @param {object[]} files - file descriptors with a `url`.
    * @param {string} directory - destination directory.
-   * @returns {Promise<string[]>} saved names.
+   * @returns {Promise<string[]>} saved relative paths.
    */
   async function downloadFiles(files, directory) {
     if (!Array.isArray(files) || files.length === 0) return []
     const saved = []
     for (const file of files) {
       if (typeof file?.url !== 'string' || file.url.length === 0) continue
+      const relative = safeRelative(file.path ?? file.name ?? file.id)
+      if (relative === null) {
+        log(`skipping a file with an unsafe path: ${String(file?.name ?? file?.id ?? '?')}`)
+        continue
+      }
       try {
         const response = await fetch(file.url, { signal: AbortSignal.timeout(options.timeoutMs) })
         if (!response.ok) throw new Error(`responded ${response.status}`)
         const buffer = Buffer.from(await response.arrayBuffer())
-        const name = safeFileName(file.name ?? file.id)
-        writeFileSync(join(directory, name), buffer)
-        saved.push(name)
+        const target = join(directory, ...relative.split('/'))
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, buffer)
+        saved.push(relative)
       } catch (error) {
-        log(`could not fetch ${file?.id ?? 'a file'}: ${error instanceof Error ? error.message : String(error)}`)
+        log(`could not fetch ${file.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
     return saved
   }
 
   /**
-   * Upload whatever the command produced into the outbox.
+   * Walk a directory, returning relative paths with forward slashes.
+   * @param {string} root - directory.
+   * @param {string} [prefix] - accumulated prefix.
+   * @returns {string[]} relative file paths.
+   */
+  function walkFiles(root, prefix = '') {
+    const found = []
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`
+      if (entry.isDirectory()) found.push(...walkFiles(join(root, entry.name), relative))
+      else if (entry.isFile()) found.push(relative)
+    }
+    return found
+  }
+
+  /**
+   * Upload whatever the command produced into the outbox, keeping its layout so
+   * the hub can attribute each file to a workspace path.
    * @param {string} directory - outbox directory.
    * @param {string} dispatchId - dispatch identifier.
    * @returns {Promise<string[]>} stored file identifiers.
    */
   async function uploadOutbox(directory, dispatchId) {
     const ids = []
-    for (const name of readdirSync(directory)) {
-      const path = join(directory, name)
+    for (const relative of walkFiles(directory)) {
+      const path = join(directory, ...relative.split('/'))
       let size = 0
       try {
         const info = statSync(path)
@@ -468,11 +492,11 @@ export async function createBridge(options) {
       }
       if (size === 0) continue
       if (size > options.maxUploadBytes) {
-        log(`${name} is ${size} bytes, over --max-upload-bytes (${options.maxUploadBytes}); not uploaded`)
+        log(`${relative} is ${size} bytes, over --max-upload-bytes (${options.maxUploadBytes}); not uploaded`)
         continue
       }
       try {
-        const query = new URLSearchParams({ name, dispatchId: String(dispatchId ?? '') })
+        const query = new URLSearchParams({ name: relative, path: relative, dispatchId: String(dispatchId ?? '') })
         const response = await fetch(`${options.hub}/api/v1/files?${query.toString()}`, {
           method: 'POST',
           headers: {
@@ -485,7 +509,7 @@ export async function createBridge(options) {
         const data = await response.json()
         if (typeof data?.file?.id === 'string') ids.push(data.file.id)
       } catch (error) {
-        log(`could not upload ${name}: ${error instanceof Error ? error.message : String(error)}`)
+        log(`could not upload ${relative}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
     return ids

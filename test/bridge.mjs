@@ -244,6 +244,7 @@ test('workdir mode carries files in and sends produced files back', async () => 
     payload.files = [{
       id: 'f-source',
       name: 'source.ts',
+      path: 'src/source.ts',
       size: 19,
       mediaType: 'text/plain',
       url: `${hub.url}/api/v1/files/f-source`,
@@ -264,8 +265,12 @@ test('workdir mode carries files in and sends produced files back', async () => 
     assert.equal(hub.state.uploads.length, 2, 'the bridge uploaded what the command produced')
     const uploaded = hub.state.uploads.map(item => item.body).join('\n')
     assert.match(uploaded, /prompt was: add tests/)
-    assert.match(uploaded, /received: source\.ts/)
+    assert.match(uploaded, /received: src\/source\.ts/, 'the nested inbox path was preserved')
     assert.match(uploaded, /HELLO FROM THE HUB/, 'the inbox file was really downloaded')
+    assert.ok(
+      hub.state.uploads.some(item => item.url.includes('path=src%2Fsummary.txt')),
+      'a produced file keeps its subdirectory in the upload',
+    )
   } finally {
     await bridge.close()
     hub.close()

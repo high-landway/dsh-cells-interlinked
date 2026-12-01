@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] — 2026-12-01
+
+Every returned file is attributed to a peer, and nothing is overwritten silently.
+
+### Added
+
+- **Change attribution.** Files record their workspace-relative path, a dispatch
+  remembers the baseline it handed out, and `lib/changes.js` diffs the returned
+  bytes against that baseline. Each change names the peer, the dispatch, the path,
+  the added/removed counts, and the unified diff.
+- **`lib/diff.js`** — a bounded unified diff: identical prefix and suffix are
+  trimmed, a middle up to 1 500 lines is aligned with an LCS table, and anything
+  larger collapses into one replaced block instead of exhausting memory.
+- **`cells_changes` tool and `GET /api/v1/changes`** — the hub agent asks who
+  changed what, optionally with the full diff; `full: true` includes it.
+- **`dispatchAutoApply`** (default `true`): a returned file is written into the
+  bound session's workspace only when that file still matches the baseline.
+- Change records are bounded (200), persisted, and published as `change` events.
+
+### Fixed
+
+- A returned file is refused as `conflict` when the workspace copy drifted, when
+  the path escapes the workspace, or when a "new" file already exists — each with
+  a reason, so a multi-model edit can never silently clobber local work.
+
+### Changed
+
+- The peer bridge preserves relative paths in both directions: attachments land at
+  `inbox/<dispatchId>/<path>` and everything under `outbox/<dispatchId>/` is
+  uploaded with the same relative path.
+
 ## [1.6.0] — 2026-12-01
 
 The channel can carry files in both directions, so a peer can hand back code.
