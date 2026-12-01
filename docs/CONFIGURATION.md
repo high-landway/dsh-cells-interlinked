@@ -33,6 +33,7 @@ reload of this file.
 | `taskTimeoutMs` | number | `1800000` | Timeout measured from the task's **last activity** — a progress update resets it — after which the task is settled as `timeout`. |
 | `dispatchTimeoutMs` | number | `15000` | How long the outbound POST waits for a synchronous peer answer. |
 | `dispatchWaitSeconds` | number | `60` | Default for `cells_dispatch`'s `waitSeconds`: how long one call keeps waiting for a late answer, 0–300. `0` returns as soon as the peer accepts. |
+| `dispatchSecret` | string | `""` | When set, outbound dispatches carry `X-Cells-Dispatch-Token: <secret>`. Set the same value as the peer bridge's `--token` so only this hub can make that bridge spend API quota. Empty means no header. |
 | `maxOpenDispatchesPerPeer` | number | `1` | How many dispatches one peer may have running at once, 1–10. A peer at the limit is skipped and reported, never queued. |
 | `maxBoardMessages` | number | `500` | Board ring size; the oldest messages are dropped. |
 | `maxPendingTasks` | number | `100` | New tasks are refused with `400` above this. |

@@ -133,6 +133,21 @@ curl -N "http://192.168.1.5:45871/api/v1/events?since=0"
 
 自己实现发现时：向枢纽主机的 `UDP 45872` 发送字面量 `DSH_CELLS_INTERLINKED_DISCOVER`，会收到一段 JSON 信标；枢纽本身每 2 秒向广播地址发同样的信标。完整字段与语义见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
+### 想让对端"被派发"，需要一个桥
+
+派发是枢纽向对端的 `callbackUrl` 发一个 HTTP POST —— 它**不会**自动变成对端模型会话里的一条消息。Claude Code、Cursor 这类没有入站端口的客户端因此只能"拉"（提交任务、取结果）。
+
+要让 GPT / Claude / Gemini / DeepSeek 的 **API** 变成能被派发的对端，用仓库里的通用桥：
+
+```bash
+# 对端机器上
+CELLS_API_KEY=sk-... CELLS_MODEL=gpt-4o-mini \
+node peer/bridge.mjs --hub http://192.168.1.5:45871 --name gpt \
+  --capabilities summarize --exec "node peer/adapters/openai.mjs" --token 与枢纽一致的密钥
+```
+
+桥会开回调端口、注册到枢纽（于是出现在 `cells_peers` 里）、把派发变成一次模型调用，再通过 `progressUrl` 上报进度、通过 `replyUrl` 回传答案。适配器覆盖 OpenAI 兼容（含 DeepSeek）、Anthropic、Gemini，也可以用 `--exec "claude -p ..."` 或 `--exec-module` 接任何推理循环。细节见 [peer/README.md](peer/README.md)。
+
 ## 安全边界
 
 **本插件默认不鉴权**，这是有意的取舍：任何能连到该端口的主机都能提交任务、写公告板、查询能力。请只在可信局域网启用，不要把端口暴露到公网。
@@ -160,6 +175,7 @@ netsh advfirewall firewall add rule name="DSH Cells Discovery" dir=in action=all
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层、依赖方向、一次任务的数据流、生命周期与不变量、扩展点 |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | 对端实现者的权威契约：发现、REST、MCP、反向派发、限额 |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `<DSH_HOME>/dsh-cells-interlinked/config.json` 全字段与状态文件 |
+| [peer/README.md](peer/README.md) | 对端侧的两个脚本：扫描发现、以及把派发变成模型回答的桥与适配器 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本记录 |
 
 ## 开发

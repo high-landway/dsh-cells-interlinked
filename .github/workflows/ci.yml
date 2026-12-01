@@ -39,5 +39,12 @@ jobs:
       - name: Syntax check the peer scanner
         run: node --check peer/discover.mjs
 
+      - name: Syntax check the bridge and its adapters
+        run: |
+          node --check peer/bridge.mjs
+          node --check peer/adapters/openai.mjs
+          node --check peer/adapters/anthropic.mjs
+          node --check peer/adapters/gemini.mjs
+
       - name: Run the wire-contract and host-assembly suites
         run: npm test

@@ -1,0 +1,453 @@
+#!/usr/bin/env node
+/**
+ * Generic peer bridge: the piece that turns "the hub POSTed a task at me" into
+ * "a model actually answered it".
+ *
+ * The hub only speaks HTTP. Nothing on a peer machine wakes that peer's model on
+ * its own, so this bridge does the translation: it opens a callback endpoint,
+ * validates the dispatch, runs whatever command you point it at (a model API
+ * adapter, `claude -p`, your own script), reports progress, and posts the answer
+ * back to the hub's reply URL.
+ *
+ * Zero dependencies, Node 18+.
+ *
+ *   node bridge.mjs --hub http://192.168.1.5:45871 --name gpt \
+ *     --exec "node adapters/openai.mjs" \
+ *     --token shared-secret
+ *
+ * The command contract is deliberately boring, so anything can be plugged in:
+ * the prompt arrives in the `CELLS_PROMPT` environment variable, the answer is
+ * whatever the command prints on stdout, and a non-zero exit means failure.
+ */
+
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { networkInterfaces, hostname } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+/** Payload discriminator the hub sends. */
+const DISPATCH_TYPE = 'dsh-cells-interlinked-dispatch'
+
+/** Defaults; every one of them can be overridden on the command line. */
+export const DEFAULTS = {
+  name: undefined,
+  bind: '0.0.0.0',
+  port: 8099,
+  path: '/dispatch',
+  hub: 'http://127.0.0.1:45871',
+  callback: undefined,
+  exec: undefined,
+  execModule: undefined,
+  token: '',
+  timeoutMs: 120000,
+  concurrency: 1,
+  maxPromptChars: 100000,
+  maxBodyBytes: 131072,
+  capabilities: [],
+  description: undefined,
+  registerIntervalMs: 60000,
+  progress: true,
+  quiet: false,
+}
+
+/**
+ * Parse `--flag value`, `--flag=value`, and `--no-flag` arguments.
+ * @param {string[]} argv - arguments after the script name.
+ * @returns {Record<string, string | boolean>} parsed options.
+ */
+export function parseArgs(argv) {
+  const options = {}
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (!token.startsWith('--')) continue
+    const equal = token.indexOf('=')
+    if (equal > 2) {
+      options[token.slice(2, equal)] = token.slice(equal + 1)
+      continue
+    }
+    const key = token.slice(2)
+    if (key.startsWith('no-')) {
+      options[key.slice(3)] = false
+      continue
+    }
+    const next = argv[index + 1]
+    if (next !== undefined && !next.startsWith('--')) {
+      options[key] = next
+      index++
+    } else {
+      options[key] = true
+    }
+  }
+  return options
+}
+
+/**
+ * The address other machines on the LAN can reach, best-ranked first.
+ * @returns {string} dotted IPv4 address.
+ */
+function primaryAddress() {
+  const found = []
+  for (const records of Object.values(networkInterfaces())) {
+    for (const info of records ?? []) {
+      const family = info.family
+      if ((family !== 'IPv4' && family !== 4) || info.internal) continue
+      found.push(info.address)
+    }
+  }
+  const rank = address => {
+    const parts = address.split('.').map(Number)
+    if (parts[0] === 10) return 0
+    if (parts[0] === 192 && parts[1] === 168) return 1
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return 2
+    if (parts[0] === 169 && parts[1] === 254) return 9
+    return 5
+  }
+  found.sort((left, right) => rank(left) - rank(right))
+  return found[0] ?? '127.0.0.1'
+}
+
+/**
+ * Turn parsed arguments into one normalized option set.
+ * @param {string[]} argv - CLI arguments.
+ * @returns {object} options.
+ */
+export function optionsFromArgv(argv) {
+  const raw = parseArgs(argv)
+  const options = { ...DEFAULTS }
+  const text = key => (typeof raw[key] === 'string' ? raw[key] : undefined)
+  const number = key => (raw[key] === undefined ? undefined : Number(raw[key]))
+
+  options.name = text('name') ?? `bridge-${hostname()}`
+  options.bind = text('bind') ?? options.bind
+  options.port = Number.isFinite(number('port')) ? Math.trunc(number('port')) : options.port
+  options.path = text('path') ?? options.path
+  options.hub = (text('hub') ?? options.hub).replace(/\/+$/, '')
+  options.callback = text('callback')
+  options.exec = text('exec')
+  options.execModule = text('exec-module')
+  options.token = text('token') ?? ''
+  options.timeoutMs = Number.isFinite(number('timeout-ms')) ? Math.trunc(number('timeout-ms')) : options.timeoutMs
+  options.concurrency = Number.isFinite(number('concurrency')) ? Math.max(1, Math.trunc(number('concurrency'))) : options.concurrency
+  options.maxPromptChars = Number.isFinite(number('max-prompt-chars')) ? Math.trunc(number('max-prompt-chars')) : options.maxPromptChars
+  options.maxBodyBytes = Number.isFinite(number('max-body-bytes')) ? Math.trunc(number('max-body-bytes')) : options.maxBodyBytes
+  options.registerIntervalMs = Number.isFinite(number('register-interval-ms')) ? Math.trunc(number('register-interval-ms')) : options.registerIntervalMs
+  options.capabilities = (text('capabilities') ?? '').split(',').map(item => item.trim()).filter(Boolean)
+  options.description = text('description')
+  options.quiet = raw['quiet'] === true
+  options.progress = raw['progress'] !== false
+  return options
+}
+
+/**
+ * Send one JSON POST, retrying twice on a network failure.
+ * @param {string} url - target.
+ * @param {object} body - JSON body.
+ * @param {{ token?: string, timeoutMs?: number }} [extra] - header and timeout.
+ * @returns {Promise<boolean>} whether the receiver accepted it.
+ */
+async function postJson(url, body, { token, timeoutMs = 10000 } = {}) {
+  const headers = { 'content-type': 'application/json' }
+  if (typeof token === 'string' && token.length > 0) headers['x-cells-dispatch-token'] = token
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (response.ok) return true
+      if (response.status < 500) return false
+    } catch {
+      // Network failure: retry once or twice.
+    }
+    await new Promise(settle => setTimeout(settle, 400 * (attempt + 1)))
+  }
+  return false
+}
+
+/**
+ * Read a request body up to a limit.
+ * @param {import('node:http').IncomingMessage} request - request.
+ * @param {number} limit - maximum bytes.
+ * @returns {Promise<string>} the body.
+ */
+function readBody(request, limit) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const chunks = []
+    let size = 0
+    request.on('data', chunk => {
+      size += chunk.length
+      if (size > limit) {
+        request.pause()
+        rejectPromise(new Error(`body exceeds ${limit} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('error', rejectPromise)
+    request.on('end', () => resolvePromise(Buffer.concat(chunks).toString('utf8')))
+  })
+}
+
+/**
+ * Write one JSON response.
+ * @param {import('node:http').ServerResponse} response - response.
+ * @param {number} status - status code.
+ * @param {unknown} value - body.
+ */
+function sendJson(response, status, value) {
+  const body = JSON.stringify(value)
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) })
+  response.end(body)
+}
+
+/**
+ * Create the bridge: a callback endpoint plus the machinery that answers.
+ * @param {object} options - normalized options; see {@link optionsFromArgv}.
+ * @returns {Promise<{ port: number, callbackUrl: string, stats: () => object, close: () => Promise<void>, ready: Promise<void> }>} the bridge.
+ */
+export async function createBridge(options) {
+  const log = message => {
+    if (!options.quiet) process.stderr.write(`[bridge ${options.name}] ${message}\n`)
+  }
+  const stats = { received: 0, answered: 0, failed: 0, rejected: 0, inflight: 0 }
+  let modulePromise = null
+
+  /**
+   * Run the configured command with the prompt in its environment and its stdout
+   * captured through a file, so no named pipes are involved at all.
+   * @param {string} prompt - the task text.
+   * @param {object} dispatch - the dispatch payload.
+   * @returns {Promise<string>} the answer.
+   */
+  async function runCommand(prompt, dispatch) {
+    const directory = mkdtempSync(join(process.env.TEMP ?? process.env.TMPDIR ?? '/tmp', 'cells-bridge-'))
+    const outPath = join(directory, 'out.txt')
+    const errPath = join(directory, 'err.txt')
+    const outFd = openSync(outPath, 'w')
+    const errFd = openSync(errPath, 'w')
+    let timer
+    try {
+      const env = {
+        ...process.env,
+        CELLS_PROMPT: prompt,
+        CELLS_DISPATCH_ID: String(dispatch?.dispatchId ?? ''),
+        CELLS_REPLY_URL: String(dispatch?.replyUrl ?? ''),
+        CELLS_HUB: options.hub,
+        CELLS_PEER_NAME: options.name,
+      }
+      const exitCode = await new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(options.exec, { shell: true, env, stdio: ['ignore', outFd, errFd], windowsHide: true })
+        timer = setTimeout(() => {
+          child.kill()
+          rejectPromise(new Error(`command timed out after ${options.timeoutMs}ms`))
+        }, options.timeoutMs)
+        timer.unref?.()
+        child.on('error', error => {
+          clearTimeout(timer)
+          rejectPromise(error)
+        })
+        child.on('close', code => {
+          clearTimeout(timer)
+          resolvePromise(code ?? 0)
+        })
+      })
+      const stdout = readFileSync(outPath, 'utf8')
+      const stderr = readFileSync(errPath, 'utf8')
+      if (exitCode !== 0) {
+        throw new Error(`command exited ${exitCode}: ${stderr.trim().slice(0, 400) || '(no stderr)'}`)
+      }
+      const answer = stdout.trim()
+      if (answer.length === 0) throw new Error('command produced no output on stdout')
+      return answer
+    } finally {
+      clearTimeout(timer)
+      try {
+        closeSync(outFd)
+        closeSync(errFd)
+      } catch {
+        // Already closed.
+      }
+      try {
+        rmSync(directory, { recursive: true, force: true })
+      } catch {
+        // Best effort.
+      }
+    }
+  }
+
+  /**
+   * Answer one dispatch with the configured command or module.
+   * @param {string} prompt - the task text.
+   * @param {object} dispatch - the dispatch payload.
+   * @returns {Promise<string>} the answer.
+   */
+  async function answer(prompt, dispatch) {
+    if (options.execModule !== undefined) {
+      modulePromise ??= import(pathToFileURL(resolve(options.execModule)).href)
+      const loaded = await modulePromise
+      const respond = loaded.respond ?? loaded.default
+      if (typeof respond !== 'function') throw new Error(`${options.execModule} must export respond()`)
+      const result = await respond({ prompt, dispatch, log })
+      const text = typeof result === 'string' ? result : result?.answer
+      if (typeof text !== 'string' || text.trim().length === 0) throw new Error('respond() returned no answer')
+      return text.trim()
+    }
+    return runCommand(prompt, dispatch)
+  }
+
+  /**
+   * Handle one accepted dispatch: report progress, answer, post the result.
+   * @param {object} dispatch - the dispatch payload.
+   */
+  async function processDispatch(dispatch) {
+    const prompt = String(dispatch.prompt ?? '').slice(0, options.maxPromptChars)
+    const progressUrl = typeof dispatch.progressUrl === 'string'
+      ? dispatch.progressUrl
+      : String(dispatch.replyUrl ?? '').replace(/\/result$/, '/progress')
+    const reply = async (status, text, note) => {
+      const ok = await postJson(dispatch.replyUrl, { status, answer: text, note }, { token: options.token })
+      if (!ok) log(`could not post the ${status} answer for ${dispatch.dispatchId}`)
+    }
+    try {
+      if (options.progress && typeof progressUrl === 'string' && progressUrl.length > 0) {
+        await postJson(progressUrl, { stage: `running ${options.exec ?? options.execModule}`, note: null }, { token: options.token })
+      }
+      const text = await answer(prompt, dispatch)
+      stats.answered += 1
+      await reply('answered', text)
+      log(`answered ${dispatch.dispatchId} (${text.length} chars)`)
+    } catch (error) {
+      stats.failed += 1
+      const message = error instanceof Error ? error.message : String(error)
+      log(`failed ${dispatch.dispatchId}: ${message}`)
+      await reply('failed', `bridge failed: ${message}`, message.slice(0, 300))
+    }
+  }
+
+  const server = createServer((request, response) => {
+    void (async () => {
+      if (request.method === 'GET') {
+        sendJson(response, 200, { ok: true, name: options.name, busy: stats.inflight, stats })
+        return
+      }
+      if (request.method !== 'POST') {
+        sendJson(response, 405, { error: 'POST only' })
+        return
+      }
+      let raw
+      try {
+        raw = await readBody(request, options.maxBodyBytes)
+      } catch (error) {
+        stats.rejected += 1
+        sendJson(response, 413, { error: error.message })
+        return
+      }
+      let dispatch
+      try {
+        dispatch = JSON.parse(raw)
+      } catch {
+        stats.rejected += 1
+        sendJson(response, 400, { error: 'body must be JSON' })
+        return
+      }
+      if (dispatch?.type !== DISPATCH_TYPE || dispatch?.v !== 1) {
+        stats.rejected += 1
+        sendJson(response, 400, { error: 'not a dsh-cells-interlinked dispatch' })
+        return
+      }
+      if (options.token.length > 0 && request.headers['x-cells-dispatch-token'] !== options.token) {
+        stats.rejected += 1
+        sendJson(response, 401, { error: 'dispatch token missing or wrong' })
+        return
+      }
+      if (stats.inflight >= options.concurrency) {
+        stats.rejected += 1
+        sendJson(response, 429, { error: `bridge is busy (${stats.inflight}/${options.concurrency})` })
+        return
+      }
+      stats.received += 1
+      stats.inflight += 1
+      // Accept immediately: the model call may outlive the hub's POST timeout.
+      response.writeHead(202)
+      response.end(JSON.stringify({ accepted: true }))
+      processDispatch(dispatch)
+        .catch(error => log(`dispatch crashed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => {
+          stats.inflight -= 1
+        })
+    })().catch(error => {
+      if (!response.headersSent) sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
+    })
+  })
+
+  await new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise)
+    server.listen(options.port, options.bind, resolvePromise)
+  })
+  const port = server.address().port
+  const callbackUrl = options.callback ?? `http://${primaryAddress()}:${port}${options.path}`
+
+  let timer = null
+  const register = async () => {
+    const body = {
+      name: options.name,
+      callbackUrl,
+      capabilities: options.capabilities,
+      description: options.description,
+    }
+    const ok = await postJson(`${options.hub}/api/v1/peers`, body, { token: options.token })
+    log(ok ? `registered with ${options.hub} as ${options.name} (${callbackUrl})` : `could not register with ${options.hub}`)
+  }
+  const ready = register()
+  if (options.registerIntervalMs > 0) {
+    timer = setInterval(() => {
+      void register()
+    }, options.registerIntervalMs)
+    timer.unref?.()
+  }
+
+  const close = async () => {
+    if (timer !== null) clearInterval(timer)
+    timer = null
+    await new Promise(resolvePromise => server.close(() => resolvePromise()))
+  }
+
+  return { port, callbackUrl, ready, stats: () => ({ ...stats }), close }
+}
+
+/**
+ * CLI entry point.
+ * @param {string[]} argv - arguments after the script name.
+ * @returns {Promise<void>} when the bridge is running.
+ */
+export async function main(argv) {
+  const options = optionsFromArgv(argv)
+  if (options.exec === undefined && options.execModule === undefined) {
+    process.stderr.write('bridge: pass --exec "<command>" or --exec-module <path>\n')
+    process.stderr.write('  the prompt arrives in CELLS_PROMPT, the answer is the command\'s stdout\n')
+    process.exitCode = 2
+    return
+  }
+  if (options.token.length === 0) {
+    process.stderr.write('[bridge] WARNING: no --token. Any host that can reach this port can spend your API quota.\n')
+  }
+  const bridge = await createBridge(options)
+  process.stderr.write(`[bridge ${options.name}] listening on ${options.callbackUrl}\n`)
+  const stop = () => {
+    void bridge.close().then(() => process.exit(0))
+  }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
+if (isMain) {
+  main(process.argv.slice(2)).catch(error => {
+    process.stderr.write(`bridge: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.exitCode = 1
+  })
+}

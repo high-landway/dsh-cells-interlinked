@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-12-01
+
+Peers that can actually answer: the bridge.
+
+### Added
+
+- **`peer/bridge.mjs`** — a zero-dependency bridge that makes a machine
+  dispatchable: it opens a callback endpoint, registers itself with the hub,
+  validates the dispatch, runs a command (or an in-process module), reports
+  progress, and posts the answer back. The command contract is one environment
+  variable and stdout: `CELLS_PROMPT` in, answer out, non-zero exit means
+  failure. Stdout and stderr are captured through files, not pipes.
+- **`peer/adapters/{openai,anthropic,gemini}.mjs`** — model API adapters for
+  OpenAI-compatible endpoints (including DeepSeek and gateways), Anthropic
+  Messages, and Google Gemini.
+- **`peer/README.md`** — how to run the scanner and the bridge, the full flag
+  table, and the security notes for a process that spends API quota.
+- The bridge's HTTP endpoint reports `GET /health` with its counters.
+
+### Changed
+
+- Outbound dispatches carry a `progressUrl`, so a receiver can report progress
+  without guessing the route.
+- New `dispatchSecret` setting: when set, dispatches carry
+  `X-Cells-Dispatch-Token`, which a bridge started with `--token` requires. This
+  is the one place a shared secret earns its keep — a bridge spends real money.
+
 ## [1.3.0] — 2026-12-01
 
 Know who can take the work, and give each peer exactly one task.

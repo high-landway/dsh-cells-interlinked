@@ -383,12 +383,20 @@ The hub POSTs to a registered peer's `callbackUrl`:
   "from": { "name": "main agent", "session": "session-abc", "remote": false },
   "prompt": "what is the current outdoor temperature?",
   "replyUrl": "http://192.168.1.5:45871/api/v1/dispatches/d-5e8b1f0c22/result",
+  "progressUrl": "http://192.168.1.5:45871/api/v1/dispatches/d-5e8b1f0c22/progress",
   "mcpUrl": "http://192.168.1.5:45871/mcp"
 }
 ```
 
 with header `X-Cells-Dispatch: <dispatchId>` and a timeout of
-`dispatchTimeoutMs` (default 15 s, clamped 1–60 s).
+`dispatchTimeoutMs` (default 15 s, clamped 1–60 s). When the hub's
+`dispatchSecret` is set, the request also carries
+`X-Cells-Dispatch-Token: <secret>`; a receiver that requires a token should
+reject everything else with `401`.
+
+A receiver normally answers `202` immediately and posts the result to
+`replyUrl` later, because a model call can outlive the POST timeout. `peer/bridge.mjs`
+implements exactly that contract.
 
 **One task per peer by default.** Before sending, the hub counts that peer's
 dispatches still in `sent`: at `maxOpenDispatchesPerPeer` (default 1) the peer is
