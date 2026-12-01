@@ -1,0 +1,7 @@
+# dsh-cells-interlinked bundle layer. One Host row, no configuration keys here: the
+# plugin reads its settings from <DSH_HOME>/dsh-cells-interlinked/config.json, which it
+# creates with defaults on first start. Keeping the row config-free means a
+# later profile patch can still override this row by id without replacing it.
+- insert:
+    - id: cells-interlinked
+      name: dsh-cells-interlinked

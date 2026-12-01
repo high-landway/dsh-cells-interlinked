@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="LAN collaboration hub">
+  <g fill="none" stroke="#3b82f6" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="18" cy="18" r="11" opacity="0.28" stroke-dasharray="2.6 2.4" />
+    <path d="M18 13.4V7.6" />
+    <path d="m14.3 20.1-4.9 3" />
+    <path d="m21.7 20.1 4.9 3" />
+  </g>
+  <g fill="#22d3ee">
+    <circle cx="18" cy="7.4" r="2.4" />
+    <circle cx="9.2" cy="23.2" r="2.4" />
+    <circle cx="26.8" cy="23.2" r="2.4" />
+  </g>
+  <circle cx="18" cy="18" r="4" fill="#3b82f6" />
+  <circle cx="18" cy="18" r="1.5" fill="#ffffff" />
+</svg>

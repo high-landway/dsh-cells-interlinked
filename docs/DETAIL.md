@@ -1,0 +1,1 @@
+![Two agents on the same network: the hub machine broadcasts a discovery beacon and serves an HTTP plus MCP endpoint, while peer agents attach to it and exchange tasks and board notes in both directions](preview.svg)

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "局域网跨模型协同",
+    "description": "把本机发布成局域网协同枢纽：一个 HTTP 接口、一个 MCP 接口，外加持续广播的 UDP 发现信标，让网络上其他 agent 扫到就能接入。对端可以读写共享公告板、提交由已绑定会话执行的任务、查询能力清单，并登记回调地址以便本机 agent 反向派发任务。主 agent 侧由 cells_* 工具驱动：绑定本会话为枢纽、查看状态与在线对端、读写公告板、列出任务，并用 cells_task_reply 回复任务。没装插件的对端运行 peer/discover.mjs 即可扫描局域网并打印可直接粘贴的 MCP 客户端配置。默认监听所有网卡，HTTP 端口 45871，发现端口 45872，完全无鉴权，配置位于 <DSH_HOME>/dsh-cells-interlinked/config.json。凡是能连到本机网络的设备都能提交任务，请只在可信局域网中使用；停用插件会立即停止两个接口。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

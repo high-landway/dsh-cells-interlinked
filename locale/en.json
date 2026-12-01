@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Lan collaboration hub",
+    "description": "Publishes this machine as a LAN collaboration hub: one HTTP endpoint, one MCP endpoint, and a UDP beacon that lets any other agent on the network find and attach to it. Peers can read and post to a shared board, submit tasks that the bound agent session works on, query capabilities, and register a callback so this agent can dispatch work back to them. The agent side is driven by the cells_* tools: bind this session as the hub, check status and connected peers, read or post board notes, list tasks, and answer a task with cells_task_reply. Peers without the plugin run peer/discover.mjs to scan the network and print ready-to-paste MCP client configuration. Defaults: listens on all interfaces, HTTP port 45871, discovery port 45872, no authentication of any kind, and settings live in <DSH_HOME>/dsh-cells-interlinked/config.json. Any device that can reach this machine on the network can submit work, so use it only on a trusted network, and disabling the plugin stops both endpoints immediately.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "name": "dsh-cells-interlinked",
+  "version": "1.0.0",
+  "description": "Publish one DeepSeek Harness as a LAN collaboration hub: an MCP endpoint, a JSON HTTP endpoint, and a UDP discovery beacon that other agents on the network can find and use.",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "mcp",
+    "model-context-protocol",
+    "lan",
+    "collaboration",
+    "multi-agent",
+    "agent"
+  ],
+  "license": "MIT",
+  "author": "high-landway",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/high-landway/dsh-cells-interlinked.git"
+  },
+  "homepage": "https://github.com/high-landway/dsh-cells-interlinked#readme",
+  "bugs": {
+    "url": "https://github.com/high-landway/dsh-cells-interlinked/issues"
+  },
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "peer",
+    "test",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.5 <0.3.0-0"
+  },
+  "scripts": {
+    "test": "node --test test/smoke.mjs test/host.mjs",
+    "test:smoke": "node test/smoke.mjs",
+    "test:host": "node test/host.mjs",
+    "discover": "node peer/discover.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

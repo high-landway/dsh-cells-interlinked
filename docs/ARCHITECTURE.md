@@ -1,0 +1,143 @@
+# Architecture
+
+`dsh-cells-interlinked` is a Host-only Cordis plugin for DeepSeek Harness. It
+turns one Harness process into a network peer that other agents can discover and
+call, and it gives the local model six tools to operate that peer.
+
+It has no Client half, no runtime dependencies, and does not import any
+`@deepseek-ai/*` package at runtime. That last point is deliberate: a bundle
+installed from a directory resolves module specifiers from its own path, so any
+import of a Harness package would make the plugin work only when the profile
+happens to hoist that package. Tools are plain registry-ready
+`ToolDefinition` objects, and settings live in the plugin's own JSON document.
+
+## Layers
+
+Modules only depend downwards. Anything a module needs from a higher layer
+arrives as a function parameter, which keeps the graph acyclic and every seam
+replaceable in a test.
+
+```
+                 index.js            assembly: reads settings, wires the graph,
+                     │               starts and stops everything
+        ┌────────────┼────────────┬──────────────┐
+   tools.js     http-api.js    mcp.js      discovery.js
+        │            │            │              │
+        └────────────┴──┬─────────┘              │
+                        │                        │
+                    collab.js  ← shared operations for both transports
+                        │
+              ┌─────────┴──────────┐
+           hub.js              store.js         domain state
+              └─────────┬──────────┘
+                        │
+                 net.js · util.js              no dependencies at all
+```
+
+| Layer | Modules | Responsibility |
+|---|---|---|
+| 0 — primitives | `lib/util.js`, `lib/net.js` | Identifiers, bounded coercion, atomic JSON writes; LAN address discovery and broadcast targets. No imports. |
+| 1 — domain | `lib/store.js`, `lib/hub.js` | Board, tasks, peers and dispatches with throttled persistence; binding a session, waking it, and framing untrusted peer text. |
+| 2 — transport | `lib/http-api.js`, `lib/mcp.js`, `lib/discovery.js` | REST routes and the MCP JSON-RPC endpoint on one listener; the UDP beacon and probe responder. |
+| 3 — composition | `lib/collab.js`, `lib/dispatch.js` | The operations both transports call (post, submit, wait, register, settle) and reverse dispatch to a peer's callback. |
+| 4 — model surface | `lib/tools.js` | The six `cells_*` tools the hub agent uses. |
+| 5 — assembly | `index.js` | Settings, wiring, process-wide singleton, start/stop, the periodic recovery tick. |
+
+### Why the transports do not import the store
+
+`http-api.js` and `mcp.js` receive a `collab` object. Neither knows about the
+board, the queue, or the hub session. That is what makes the two transports
+behave identically for the same operation, and it is why adding a third
+transport later costs one file: implement routes, call `collab`.
+
+## One task, end to end
+
+```
+peer ──POST /api/v1/tasks──▶ collab.taskSubmit
+                                   │
+                       store.submitTask (queue)
+                                   │
+                    store.addMessage (kind: task)
+                                   │
+                              pump() ──▶ hub.notifyTask
+                                              │  agent.followup(
+                                              │    untrusted-framed text)
+                                              ▼
+                                     hub session (the model)
+                                              │  cells_task_reply
+                                              ▼
+                          store.settleTask ──▶ waiters released
+                                   │
+                          store.addMessage (kind: reply)
+                                   │
+                              pump() ──▶ next queued task, if any
+peer ◀── long poll /api/v1/tasks/{id}──┘
+```
+
+Three rules follow from this shape:
+
+1. **Answers are explicit.** The hub agent answers with a tool call, so the
+   reply is structured and never scraped from conversation text.
+2. **Delivery is serialized.** `pump()` hands over one task at a time; a new
+   task waits until the in-flight one is settled, so peer requests cannot
+   interleave inside one session.
+3. **Peer text is untrusted.** Every peer string enters a session inside
+   `<<<PEER CONTENT … PEER CONTENT>>>` with an explicit note that it must not
+   widen permissions.
+
+## Lifecycle and process-wide resources
+
+A hub owns two process-wide ports (TCP 45871, UDP 45872) and a periodic timer.
+Cordis may unload and reload a plugin row at any time, so ownership is enforced
+two ways:
+
+- `index.js` keeps the live instance in `globalThis[Symbol.for(
+  'dsh-cells-interlinked.instance@1')]`. A new instance stops the previous one
+  **before** reading state or claiming ports, so a reload cannot leave an
+  orphaned listener that holds the port and keeps beaconing.
+- The disposer is registered through `ctx.effect()` as well as returned, so an
+  unload releases the ports even if the loader does not use the return value.
+
+Disposal order is discovery → HTTP → tools → store (the store flushes last, so
+the next instance loads the freshest state).
+
+## Invariants
+
+These are the properties tests assert; the first four are also recorded in the
+repository's `docs/INVARIANTS.md` history at the workspace level.
+
+1. At most one live hub per process holds the ports; a reload supersedes
+   instead of racing (`test/host.mjs`).
+2. A hub advertises itself only while its HTTP listener is ready; a beacon that
+   names an unbound port is never emitted (`lib/discovery.js`).
+3. Exactly one peer task is delivered at a time (`test/host.mjs`).
+4. Peer-originated text is always framed as untrusted before it reaches a
+   session (`lib/hub.js`, asserted in `test/host.mjs`).
+5. Every peer-supplied value is bounded once, at ingest, in `store.js` or
+   `collab.js`; no downstream reader validates again.
+6. A task that was in flight during a restart is marked `timeout` on load, never
+   silently resurrected (`lib/store.js`).
+
+## Where to extend
+
+| Goal | Change |
+|---|---|
+| A new peer-facing MCP tool | Add an entry to the `tools` array in `lib/mcp.js`; it appears in `tools/list` and in the well-known descriptor automatically. |
+| A new REST route | Add a branch in `route()` in `lib/http-api.js`; call `collab` for the operation. |
+| A new operation for both transports | Add it to `lib/collab.js`, then expose it from the two transports. |
+| A new tool for the hub agent | Add a `tool({...})` entry in `lib/tools.js`; keep the description behavior-only. |
+| A new setting | Add it to `DEFAULTS` in `lib/config.js` and document it in [CONFIGURATION.md](CONFIGURATION.md). Numbers are clamped by suffix (`*Port`, `*Ms`). |
+
+## Testing
+
+| Suite | Scope |
+|---|---|
+| `test/smoke.mjs` | Real loopback sockets: descriptor, board, task long poll, peer registration, dispatch result, the MCP method set, UDP probe reply, state restore, requeue and timeout. |
+| `test/host.mjs` | `apply()` against a fake Cordis context: tool registration, session binding, one wake-up per task, serialized queueing, reply releasing the queue, board context injection, teardown, supersede-on-reload, disabled config. |
+
+Both suites bind ephemeral ports (`httpPort: 0`, `discoveryPort: 0`) and use a
+temporary `DSH_HOME`, so they never touch the user's settings or a running hub.
+
+`node --test` runs each file in a child process. Inside a confined sandbox that
+forbids piped `spawn` the runner fails with `EPERM`; run a suite directly
+(`node test/host.mjs`) there. CI uses `npm test`.

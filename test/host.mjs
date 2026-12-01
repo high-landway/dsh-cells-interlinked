@@ -1,0 +1,281 @@
+/**
+ * Host-side integration test: activate the real plugin entry against a fake
+ * Cordis context (no DSH, no network peer) and drive the whole loop — tool
+ * registration, session binding, a peer task delivered as one wake-up prompt,
+ * serialized queueing, the answer reaching a waiting peer, and teardown.
+ *
+ *   node test/host.mjs
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/** @param {number} ms - delay in milliseconds. */
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/**
+ * Poll a predicate until it holds; the listeners bind asynchronously, so a test
+ * must wait for the `listening` callbacks rather than assume them.
+ * @param {() => Promise<boolean> | boolean} predicate - condition.
+ * @param {number} [timeoutMs] - total budget.
+ * @returns {Promise<boolean>} whether it held within the budget.
+ */
+async function waitUntil(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return true
+    await delay(25)
+  }
+  return false
+}
+
+/**
+ * Build a minimal context with the services the plugin injects.
+ * @returns {{ ctx: object, tools: Map<string, object>, register: (agent: object) => void }} the fixture.
+ */
+function createFakeContext() {
+  const tools = new Map()
+  const agents = new Map()
+  const ctx = {
+    tools: {
+      register(definition) {
+        tools.set(definition.name, definition)
+        return () => tools.delete(definition.name)
+      },
+    },
+    agents: {
+      get: id => agents.get(id),
+      list: () => [...agents.values()],
+    },
+    logger: () => ({ info() {}, warn() {} }),
+  }
+  return {
+    ctx,
+    tools,
+    register(agent) {
+      agents.set(agent.session.id, agent)
+      return () => agents.delete(agent.session.id)
+    },
+  }
+}
+
+/**
+ * Create a fake hub agent that records what the plugin delivers.
+ * @param {string} id - session id.
+ * @returns {{ agent: object, followups: string[], injections: string[] }} the fixture.
+ */
+function createFakeAgent(id) {
+  const followups = []
+  const injections = []
+  return {
+    followups,
+    injections,
+    agent: {
+      session: { id },
+      status: 'idle',
+      followup(message) {
+        followups.push(message.content.map(block => block.text).join('\n'))
+      },
+      inject(message) {
+        injections.push(message.content.map(block => block.text).join('\n'))
+      },
+    },
+  }
+}
+
+/**
+ * Point the plugin at a throwaway DSH home with test settings.
+ * @returns {{ home: string, configPath: string }} the prepared home.
+ */
+function prepareHome() {
+  const home = mkdtempSync(join(tmpdir(), 'cells-interlinked-home-'))
+  const directory = join(home, 'dsh-cells-interlinked')
+  mkdirSync(directory, { recursive: true })
+  const configPath = join(directory, 'config.json')
+  writeFileSync(configPath, JSON.stringify({
+    enabled: true,
+    bindAddress: '127.0.0.1',
+    httpPort: 0,
+    discoveryPort: 0,
+    wakeOnTask: true,
+    wakeOnBoardPost: false,
+    taskTimeoutMs: 600000,
+    requestLimitPerMinute: 10000,
+  }, null, 2), 'utf8')
+  process.env.DSH_HOME = home
+  return { home, configPath }
+}
+
+test('apply() registers tools, binds a session, and round-trips a peer task', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const { ctx, tools, register } = createFakeContext()
+  const { agent, followups, injections } = createFakeAgent('session-test-1')
+  register(agent)
+
+  const dispose = apply(ctx, {})
+  assert.ok(typeof dispose === 'function', 'apply returns its disposer')
+  let baseUrl = null
+
+  try {
+    assert.deepEqual([...tools.keys()].sort(), [
+      'cells_bind',
+      'cells_board',
+      'cells_dispatch',
+      'cells_status',
+      'cells_task_reply',
+      'cells_tasks',
+    ])
+
+    const ready = await waitUntil(async () => {
+      const probe = await tools.get('cells_status').execute({}, {})
+      return probe.server.started === true && probe.discovery.started === true
+    })
+    assert.ok(ready, 'both listeners are up')
+
+    const status = await tools.get('cells_status').execute({}, {})
+    assert.equal(status.server.started, true, 'the HTTP listener is running')
+    assert.equal(status.discovery.started, true, 'the discovery socket is running')
+    assert.equal(status.hub.bound, null, 'nothing is bound before cells_bind')
+    const base = `http://127.0.0.1:${status.server.port}`
+    baseUrl = base
+
+    // Binding this session is what makes peer work arrive here.
+    const bound = await tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    assert.equal(bound.bound, 'session-test-1')
+    assert.equal(bound.live, true)
+
+    // A peer submits the first task: it must reach the bound session as one prompt.
+    const first = await (await fetch(`${base}/api/v1/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'summarize the workspace', name: 'Peer X' }),
+    })).json()
+    assert.equal(first.task.status, 'delivered')
+    assert.equal(followups.length, 1, 'the hub session was woken once')
+    assert.match(followups[0], /task t-/)
+    assert.match(followups[0], /Peer X/)
+    assert.match(followups[0], /<<<PEER CONTENT/)
+    assert.match(followups[0], /cells_task_reply/)
+    assert.match(followups[0], /summarize the workspace/)
+
+    // A second task waits: only one task is handed over at a time.
+    const second = await (await fetch(`${base}/api/v1/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'second task', name: 'Peer Y' }),
+    })).json()
+    assert.equal(second.task.status, 'queued')
+    assert.equal(followups.length, 1, 'no second wake-up while one task is in flight')
+
+    // Answering the first task releases the queue and settles the waiting peer.
+    const waiting = fetch(`${base}/api/v1/tasks/${first.task.id}?wait=5`).then(response => response.json())
+    await delay(100)
+    const replied = await tools.get('cells_task_reply').execute({ taskId: first.task.id, answer: 'the workspace is small' }, {})
+    assert.equal(replied.task.status, 'done')
+    const settled = await waiting
+    assert.equal(settled.task.answer, 'the workspace is small')
+
+    assert.equal(followups.length, 2, 'the next queued task was handed over')
+    assert.match(followups[1], /second task/)
+    const listed = await tools.get('cells_tasks').execute({}, {})
+    assert.equal(listed.tasks.find(task => task.id === second.task.id).status, 'delivered')
+
+    // A plain note waits on the board; only `notify` asks the hub agent to look.
+    await fetch(`${base}/api/v1/board`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'a quiet note', name: 'Peer Z' }),
+    })
+    assert.equal(injections.length, 0, 'a plain board note disturbs neither a turn nor the inbox')
+
+    const notified = await (await fetch(`${base}/api/v1/board`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'look at this', name: 'Peer Z', notify: true }),
+    })).json()
+    assert.equal(notified.message.seq > 0, true)
+    assert.equal(injections.length, 1, 'a notified note arrives as context while wakeOnBoardPost is false')
+    assert.match(injections[0], /look at this/)
+
+    const board = await tools.get('cells_board').execute({ action: 'read' }, {})
+    assert.equal(board.messages.at(-1).text, 'look at this')
+
+    // Posting from the hub agent works and is attributed to it.
+    const posted = await tools.get('cells_board').execute({ action: 'post', text: 'acknowledged' }, {})
+    assert.equal(posted.message.from.name, 'main agent')
+
+    // Clearing the binding parks further tasks in the queue.
+    await tools.get('cells_bind').execute({ action: 'clear' }, { agent })
+    const third = await (await fetch(`${base}/api/v1/tasks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'third task', name: 'Peer W' }),
+    })).json()
+    assert.equal(third.task.status, 'queued')
+  } finally {
+    dispose()
+  }
+
+  assert.ok(baseUrl !== null)
+  await assert.rejects(
+    fetch(`${baseUrl}/api/v1/health`, { signal: AbortSignal.timeout(2000) }),
+    'the listener is closed after dispose',
+  )
+})
+
+test('a new instance supersedes the previous one instead of losing the port', async () => {
+  const { home } = prepareHome()
+  const { apply } = await import('../index.js')
+
+  const firstContext = createFakeContext()
+  const firstDispose = apply(firstContext.ctx, {})
+  const firstStatus = await waitUntil(async () => {
+    const probe = await firstContext.tools.get('cells_status').execute({}, {})
+    return probe.server.started === true
+  })
+  assert.ok(firstStatus)
+  const firstReport = await firstContext.tools.get('cells_status').execute({}, {})
+  const port = firstReport.server.port
+  assert.ok(port > 0)
+
+  // Pin the next instance to the same port: it must stop the first one first.
+  writeFileSync(join(home, 'dsh-cells-interlinked', 'config.json'), JSON.stringify({
+    enabled: true,
+    bindAddress: '127.0.0.1',
+    httpPort: port,
+    discoveryPort: 0,
+  }), 'utf8')
+
+  const secondContext = createFakeContext()
+  const secondDispose = apply(secondContext.ctx, {})
+  const secondReady = await waitUntil(async () => {
+    const probe = await secondContext.tools.get('cells_status').execute({}, {})
+    return probe.server.started === true
+  })
+  assert.ok(secondReady, 'the second instance bound the same port')
+
+  try {
+    const secondReport = await secondContext.tools.get('cells_status').execute({}, {})
+    assert.equal(secondReport.server.port, port)
+    assert.equal(secondReport.server.error, null, 'no EADDRINUSE: the first instance released the port')
+    const health = await (await fetch(`http://127.0.0.1:${port}/api/v1/health`)).json()
+    assert.equal(health.ok, true)
+  } finally {
+    secondDispose()
+    firstDispose()
+  }
+})
+
+test('apply() starts nothing when the stored config disables the hub', async () => {
+  const { home } = prepareHome()
+  writeFileSync(join(home, 'dsh-cells-interlinked', 'config.json'), JSON.stringify({ enabled: false }), 'utf8')
+  const { apply } = await import('../index.js')
+  const { ctx, tools } = createFakeContext()
+  const result = apply(ctx, {})
+  assert.equal(result, undefined)
+  assert.equal(tools.size, 0)
+})
