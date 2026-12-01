@@ -122,6 +122,21 @@ number they saw; callers that fell behind the ring get a `reset` event and
 re-read the views. MCP peers use the same numbers through the long-poll routes
 instead.
 
+## Reverse dispatch: one call can wait
+
+`cells_dispatch` posts to each peer's callback, then — when `waitSeconds` is
+above zero — registers a waiter on every dispatch that is still open
+(`store.waitDispatch`). That is what turns "fire and forget" into a collaboration
+step the model can complete in one call.
+
+The two arrival paths must not overlap: an answer that lands while a waiter
+exists is returned by the waiting call, and the plugin deliberately skips the
+wake-up, because a second prompt would only re-tell the same answer. An answer
+with nobody waiting wakes the session (`wakeOnDispatchResult`, default on) so
+work continues on its own; with the switch off it is injected as context
+instead. `store.dispatchWaiterCount(id)` is what keeps the cases apart, and the
+decision lives in one place, `collab.dispatchResult`.
+
 ## Lifecycle and process-wide resources
 
 A hub owns two process-wide ports (TCP 45871, UDP 45872) and a periodic timer.
@@ -159,6 +174,9 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
    tools refuse a target that resolves outside the session workspace.
 7. A task that was in flight during a restart is marked `timeout` on load, never
    silently resurrected (`lib/store.js`).
+8. A dispatch answer reaches the hub exactly once: as the result of the waiting
+   tool call, or as one wake-up when nobody waited — never both
+   (`lib/collab.js`, asserted in `test/host.mjs`).
 
 ## Where to extend
 

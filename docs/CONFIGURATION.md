@@ -29,8 +29,10 @@ reload of this file.
 | `beaconIntervalMs` | number | `2000` | Broadcast interval, clamped to 200–3 600 000. |
 | `wakeOnTask` | boolean | `true` | When `false`, peer tasks queue but the bound session is never woken. |
 | `wakeOnBoardPost` | boolean | `false` | `false`: a board post with `notify: true` is injected as context without interrupting a turn. `true`: it wakes the session. |
-| `taskTimeoutMs` | number | `600000` | A delivered task older than this is settled as `timeout`. |
-| `dispatchTimeoutMs` | number | `15000` | How long reverse dispatch waits for a synchronous peer answer. |
+| `wakeOnDispatchResult` | boolean | `true` | A peer's answer to an outbound dispatch wakes the session. Set it `false` to only inject the answer as context. A caller that is already waiting for that dispatch never gets a duplicate wake-up. |
+| `taskTimeoutMs` | number | `1800000` | Timeout measured from the task's **last activity** — a progress update resets it — after which the task is settled as `timeout`. |
+| `dispatchTimeoutMs` | number | `15000` | How long the outbound POST waits for a synchronous peer answer. |
+| `dispatchWaitSeconds` | number | `60` | Default for `cells_dispatch`'s `waitSeconds`: how long one call keeps waiting for a late answer, 0–300. `0` returns as soon as the peer accepts. |
 | `maxBoardMessages` | number | `500` | Board ring size; the oldest messages are dropped. |
 | `maxPendingTasks` | number | `100` | New tasks are refused with `400` above this. |
 | `maxMessageChars` | number | `8000` | Board text cap (truncated at ingest). |

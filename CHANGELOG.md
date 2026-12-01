@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] — 2026-12-01
+
+Collaboration that completes on its own instead of waiting for the next prompt.
+
+### Added
+
+- **`cells_dispatch` waits for late answers.** `waitSeconds` (0–300, default
+  `dispatchWaitSeconds`) keeps one tool call waiting after the peer accepts the
+  task, so "dispatch and collect the result" is a single call. A peer that answers
+  synchronously still returns in the same call, and every dispatch view now
+  carries its `progress`.
+- **Dispatch answers wake the hub by default.** `wakeOnDispatchResult` (default
+  `true`) turns an unattended answer into a follow-up turn; set it `false` to keep
+  the old inject-only behavior. A caller that is already waiting for that dispatch
+  is never woken twice.
+- `lib/store.js` exports `lastActivityOf` and `isTaskStale` so the timeout policy
+  is testable on its own.
+
+### Changed
+
+- **Task timeout is measured from the last activity, not from delivery.** Every
+  `cells_task_progress` update resets the clock, so a long job that keeps
+  reporting itself alive is no longer killed mid-work.
+- **`taskTimeoutMs` default is now 30 minutes** (was 10), because multi-model
+  collaborations routinely exceed ten minutes.
+- The wake-up message for a peer task now tells the hub agent that it may split
+  the work with `cells_dispatch`, that progress updates extend the budget, and
+  that produced files should be shared and attached to the reply.
+
 ## [1.1.0] — 2026-12-01
 
 Files, progress, and results — the parts a text-only channel could not carry.

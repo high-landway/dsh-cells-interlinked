@@ -12,7 +12,7 @@
  */
 
 import { loadConfig } from './lib/config.js'
-import { Store } from './lib/store.js'
+import { Store, isTaskStale } from './lib/store.js'
 import { createHub } from './lib/hub.js'
 import { createDiscovery } from './lib/discovery.js'
 import { createHttpApi } from './lib/http-api.js'
@@ -249,15 +249,17 @@ export function apply(ctx, rowConfig) {
     const stamp = Date.now()
     const live = hub.state().live
     for (const task of store.listTasks({ status: 'delivered', limit: 200 })) {
-      const age = stamp - (task.deliveredAt ?? stamp)
-      if (!live && age > 3000) {
+      const handoverAge = stamp - (task.deliveredAt ?? stamp)
+      if (!live && handoverAge > 3000) {
         store.requeueTask(task.id)
         continue
       }
-      if (age > config.taskTimeoutMs) {
+      // Staleness is measured from the last progress update, so a long job that
+      // keeps reporting itself alive is never timed out mid-work.
+      if (isTaskStale(task, stamp, config.taskTimeoutMs)) {
         store.settleTask(task.id, {
           status: 'timeout',
-          note: 'the hub session did not answer within the configured budget',
+          note: 'no activity within the configured budget; report progress with cells_task_progress to extend it',
         })
       }
     }

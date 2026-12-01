@@ -189,6 +189,10 @@ the agent's next board read. Response:
 when the work is not measurable. `progressHistory` keeps the last 20 updates.
 `files` holds the file records attached to the result (see [Files](#files)).
 
+A delivered task times out only after `taskTimeoutMs` **of inactivity**: every
+progress update resets that clock, so a long job that keeps reporting itself
+alive is never killed mid-work.
+
 `status` is one of:
 
 | Status | Meaning |
@@ -374,8 +378,17 @@ The peer answers in one of two ways:
 | non-`2xx` | Settled `failed`. |
 | timeout | Left `sent` with a note, so a slow peer can still answer later. |
 
-A late answer reaches the hub agent as **context**, not as a wake-up, so it
-never interrupts a turn in progress.
+A late answer reaches the hub agent in one of two ways, never both:
+
+- If the dispatch call is still waiting (`waitSeconds` in `cells_dispatch`), the
+  answer is returned by that call. The hub suppresses the wake-up because the
+  caller already holds the result.
+- If nobody is waiting — the wait elapsed, or the call used `waitSeconds: 0` —
+  the answer **wakes** the hub session by default (`wakeOnDispatchResult`), which
+  is what lets a collaboration continue without anyone polling. With that setting
+  off, the answer is only injected as context for the next turn.
+
+Either way the text is framed as untrusted peer data.
 
 ## 4. MCP
 

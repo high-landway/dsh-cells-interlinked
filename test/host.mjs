@@ -10,8 +10,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+import { isTaskStale, lastActivityOf } from '../lib/store.js'
 
 /** @param {number} ms - delay in milliseconds. */
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -320,6 +323,83 @@ test('a new instance supersedes the previous one instead of losing the port', as
   } finally {
     secondDispose()
     firstDispose()
+  }
+})
+
+test('progress extends the task timeout budget', () => {
+  const task = { at: 1000, deliveredAt: 2000, progress: { at: 5000 } }
+  assert.equal(lastActivityOf(task), 5000, 'the latest progress update is the activity mark')
+  assert.equal(isTaskStale(task, 5900, 1000), false)
+  assert.equal(isTaskStale(task, 6100, 1000), true)
+  assert.equal(lastActivityOf({ at: 1000, deliveredAt: 2000, progress: null }), 2000, 'without progress the handover counts')
+  assert.equal(lastActivityOf({ at: 1000 }), 1000)
+})
+
+test('a dispatch waits for a late answer, and only an unattended answer wakes the hub', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent, followups } = createFakeAgent('session-dispatch-1')
+  fixture.register(agent)
+
+  // A peer that always accepts and answers later through the reply URL.
+  const received = []
+  const peerServer = createServer((request, response) => {
+    let body = ''
+    request.on('data', chunk => {
+      body += chunk
+    })
+    request.on('end', () => {
+      received.push(JSON.parse(body))
+      response.writeHead(202)
+      response.end()
+    })
+  })
+  await new Promise(resolve => peerServer.listen(0, '127.0.0.1', resolve))
+  const peerPort = peerServer.address().port
+
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'slow peer', callbackUrl: `http://127.0.0.1:${peerPort}/dispatch` }),
+    })
+
+    const reply = async (dispatchId, answer) => {
+      const response = await fetch(`${base}/api/v1/dispatches/${dispatchId}/result`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answer }),
+      })
+      assert.equal(response.status, 200)
+    }
+
+    // Case 1: the tool call itself holds the wait, so the answer must not wake.
+    const first = fixture.tools.get('cells_dispatch').execute({ target: 'slow peer', prompt: 'check the log', waitSeconds: 5 }, { agent })
+    assert.ok(await waitUntil(() => received.length > 0), 'the peer received the dispatch')
+    await delay(100)
+    await reply(received[0].dispatchId, 'the log is clean')
+    const waited = await first
+    assert.equal(waited.dispatches[0].status, 'answered')
+    assert.equal(waited.dispatches[0].answer, 'the log is clean')
+    assert.equal(followups.length, 0, 'a waiting caller is not woken twice')
+
+    // Case 2: nobody waits, so the answer wakes the session by itself.
+    const second = await fixture.tools.get('cells_dispatch').execute({ target: 'slow peer', prompt: 'second job', waitSeconds: 0 }, { agent })
+    assert.equal(second.dispatches[0].status, 'sent')
+    await reply(received[1].dispatchId, 'second answer')
+    assert.ok(await waitUntil(() => followups.length > 0), 'an unattended answer wakes the hub')
+    assert.match(followups[0], /second answer/)
+    assert.match(followups[0], /untrusted peer data/)
+  } finally {
+    peerServer.close()
+    dispose()
   }
 })
 
