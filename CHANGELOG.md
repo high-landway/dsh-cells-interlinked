@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] — 2026-12-01
+
+The channel can carry files in both directions, so a peer can hand back code.
+
+### Added
+
+- **`cells_dispatch(files: [...])`.** A dispatch may carry files that are already
+  in the hub's store; the payload lists them with download URLs, so a receiver
+  only has to fetch them.
+- **Produced files ride along with the answer.** A peer uploads with
+  `POST /api/v1/files?dispatchId=<id>` and lists the ids in its result
+  (`{"files": ["f-…"]}`); they appear on the dispatch in the progress board, and
+  the hub agent can materialise them with `cells_files(action: "take")`.
+- **`bridge.mjs --workdir`.** Per dispatch the bridge creates
+  `<workdir>/inbox/<id>` and `<workdir>/outbox/<id>`, downloads attachments into
+  the inbox, exposes `CELLS_INBOX_DIR` / `CELLS_OUTBOX_DIR` to the command, and
+  uploads everything the command writes into the outbox (capped by
+  `--max-upload-bytes`, default 25 MiB).
+
+### Changed
+
+- File records remember the dispatch that produced them (`dispatchId`), and
+  dispatch views carry their attached files.
+- Task and dispatch views handed to peers now include a download `url` on every
+  file, so no peer needs to know the hub's routing to fetch bytes.
+
 ## [1.5.0] — 2026-12-01
 
 Peers that cannot be reached can still take part.

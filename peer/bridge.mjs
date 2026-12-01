@@ -22,7 +22,7 @@
 
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -51,6 +51,8 @@ export const DEFAULTS = {
   progress: true,
   quiet: false,
   inbox: false,
+  workdir: undefined,
+  maxUploadBytes: 26214400,
   consoleBind: '127.0.0.1',
   consolePort: 8099,
   leaseMs: 60000,
@@ -145,6 +147,8 @@ export function optionsFromArgv(argv) {
   options.progress = raw['progress'] !== false
   options.inbox = raw['inbox'] === true
   options.sse = raw['sse'] === true
+  options.workdir = text('workdir')
+  options.maxUploadBytes = Number.isFinite(number('max-upload-bytes')) ? Math.trunc(number('max-upload-bytes')) : options.maxUploadBytes
   options.consoleBind = text('console-bind') ?? options.consoleBind
   options.consolePort = Number.isFinite(number('console-port')) ? Math.trunc(number('console-port')) : options.consolePort
   options.leaseMs = Number.isFinite(number('lease-ms')) ? Math.trunc(number('lease-ms')) : options.leaseMs
@@ -324,6 +328,9 @@ export async function createBridge(options) {
         CELLS_REPLY_URL: String(dispatch?.replyUrl ?? ''),
         CELLS_HUB: options.hub,
         CELLS_PEER_NAME: options.name,
+        ...(dispatch?.inboxDir === undefined || dispatch?.inboxDir === null
+          ? {}
+          : { CELLS_INBOX_DIR: dispatch.inboxDir, CELLS_OUTBOX_DIR: dispatch.outboxDir }),
       }
       const exitCode = await new Promise((resolvePromise, rejectPromise) => {
         const child = spawn(options.exec, { shell: true, env, stdio: ['ignore', outFd, errFd], windowsHide: true })
@@ -389,31 +396,142 @@ export async function createBridge(options) {
    * Handle one accepted dispatch: report progress, answer, post the result.
    * @param {object} dispatch - the dispatch payload.
    */
+  /**
+   * Reduce a peer-supplied name to one safe path segment.
+   * @param {unknown} value - candidate.
+   * @returns {string} the safe name.
+   */
+  function safeFileName(value) {
+    const text = String(value ?? 'file')
+    const segment = text.split(/[\\/]/).pop() ?? 'file'
+    const cleaned = segment.replace(/[\u0000-\u001f<>:"|?*]+/g, ' ').replace(/^[.\s]+/, '').trim().slice(0, 120)
+    return cleaned.length > 0 ? cleaned : 'file'
+  }
+
+  /**
+   * Prepare the per-dispatch inbox and outbox directories when --workdir is set.
+   * @param {string} dispatchId - dispatch identifier.
+   * @returns {{ inbox: string, outbox: string }} the directories.
+   */
+  function prepareWorkspace(dispatchId) {
+    const safeId = String(dispatchId ?? 'dispatch').replace(/[^A-Za-z0-9_-]/g, '_')
+    const root = resolve(options.workdir)
+    const inbox = join(root, 'inbox', safeId)
+    const outbox = join(root, 'outbox', safeId)
+    mkdirSync(inbox, { recursive: true })
+    mkdirSync(outbox, { recursive: true })
+    return { inbox, outbox }
+  }
+
+  /**
+   * Download the files the hub attached to a dispatch.
+   * @param {object[]} files - file descriptors with a `url`.
+   * @param {string} directory - destination directory.
+   * @returns {Promise<string[]>} saved names.
+   */
+  async function downloadFiles(files, directory) {
+    if (!Array.isArray(files) || files.length === 0) return []
+    const saved = []
+    for (const file of files) {
+      if (typeof file?.url !== 'string' || file.url.length === 0) continue
+      try {
+        const response = await fetch(file.url, { signal: AbortSignal.timeout(options.timeoutMs) })
+        if (!response.ok) throw new Error(`responded ${response.status}`)
+        const buffer = Buffer.from(await response.arrayBuffer())
+        const name = safeFileName(file.name ?? file.id)
+        writeFileSync(join(directory, name), buffer)
+        saved.push(name)
+      } catch (error) {
+        log(`could not fetch ${file?.id ?? 'a file'}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return saved
+  }
+
+  /**
+   * Upload whatever the command produced into the outbox.
+   * @param {string} directory - outbox directory.
+   * @param {string} dispatchId - dispatch identifier.
+   * @returns {Promise<string[]>} stored file identifiers.
+   */
+  async function uploadOutbox(directory, dispatchId) {
+    const ids = []
+    for (const name of readdirSync(directory)) {
+      const path = join(directory, name)
+      let size = 0
+      try {
+        const info = statSync(path)
+        if (!info.isFile()) continue
+        size = info.size
+      } catch {
+        continue
+      }
+      if (size === 0) continue
+      if (size > options.maxUploadBytes) {
+        log(`${name} is ${size} bytes, over --max-upload-bytes (${options.maxUploadBytes}); not uploaded`)
+        continue
+      }
+      try {
+        const query = new URLSearchParams({ name, dispatchId: String(dispatchId ?? '') })
+        const response = await fetch(`${options.hub}/api/v1/files?${query.toString()}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/octet-stream',
+            ...(options.token.length > 0 ? { 'x-cells-dispatch-token': options.token } : {}),
+          },
+          body: readFileSync(path),
+        })
+        if (!response.ok) throw new Error(`upload responded ${response.status}`)
+        const data = await response.json()
+        if (typeof data?.file?.id === 'string') ids.push(data.file.id)
+      } catch (error) {
+        log(`could not upload ${name}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return ids
+  }
+
   async function processDispatch(dispatch) {
     const prompt = String(dispatch.prompt ?? '').slice(0, options.maxPromptChars)
     pushEntry('hub', prompt, dispatch.dispatchId)
     const progressUrl = typeof dispatch.progressUrl === 'string'
       ? dispatch.progressUrl
       : String(dispatch.replyUrl ?? '').replace(/\/result$/, '/progress')
-    const reply = async (status, text, note) => {
-      const ok = await postJson(dispatch.replyUrl, { status, answer: text, note }, { token: options.token })
+    const reply = async (status, text, note, files) => {
+      const body = { status, answer: text, note }
+      if (Array.isArray(files) && files.length > 0) body.files = files
+      const ok = await postJson(dispatch.replyUrl, body, { token: options.token })
       if (!ok) log(`could not post the ${status} answer for ${dispatch.dispatchId}`)
     }
+
+    // With --workdir the exchange becomes file-based: the hub's attachments land in
+    // inbox/<dispatchId>, and anything the command writes to outbox/<dispatchId>
+    // goes back with the answer.
+    let workspace
+    if (options.workdir !== undefined) {
+      workspace = prepareWorkspace(dispatch.dispatchId)
+      const saved = await downloadFiles(dispatch.files, workspace.inbox)
+      if (saved.length > 0) pushEntry('note', `${saved.length} file(s) received into ${workspace.inbox}`, dispatch.dispatchId)
+      dispatch = { ...dispatch, inboxDir: workspace.inbox, outboxDir: workspace.outbox }
+    }
+
     try {
       if (options.progress && typeof progressUrl === 'string' && progressUrl.length > 0) {
         await postJson(progressUrl, { stage: `running ${options.exec ?? options.execModule}`, note: null }, { token: options.token })
       }
       const text = await answer(prompt, dispatch)
+      const produced = workspace === undefined ? [] : await uploadOutbox(workspace.outbox, dispatch.dispatchId)
       stats.answered += 1
-      pushEntry('peer', text, dispatch.dispatchId)
-      await reply('answered', text)
-      log(`answered ${dispatch.dispatchId} (${text.length} chars)`)
+      pushEntry('peer', produced.length > 0 ? `${text}\n\n[${produced.length} file(s) sent back]` : text, dispatch.dispatchId)
+      await reply('answered', text, null, produced)
+      log(`answered ${dispatch.dispatchId} (${text.length} chars, ${produced.length} file(s))`)
     } catch (error) {
+      const produced = workspace === undefined ? [] : await uploadOutbox(workspace.outbox, dispatch.dispatchId).catch(() => [])
       stats.failed += 1
       const message = error instanceof Error ? error.message : String(error)
       pushEntry('peer', `failed: ${message}`, dispatch.dispatchId)
       log(`failed ${dispatch.dispatchId}: ${message}`)
-      await reply('failed', `bridge failed: ${message}`, message.slice(0, 300))
+      await reply('failed', `bridge failed: ${message}`, message.slice(0, 300), produced)
     }
   }
 

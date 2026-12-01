@@ -597,6 +597,75 @@ test('a peer without a callback receives through its inbox, leased and re-delive
   }
 })
 
+test('a dispatch carries files out and brings produced files back', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-files-dispatch-1')
+  fixture.register(agent)
+  const received = []
+  const peer = await startPeer(body => {
+    received.push(body)
+    return { status: 202, body: '' }
+  })
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'coder', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`, capabilities: ['code'] }),
+    })
+
+    const uploaded = await (await fetch(`${base}/api/v1/files?name=source.ts`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'export const x = 1',
+    })).json()
+
+    const sent = await fixture.tools.get('cells_dispatch').execute({
+      target: 'coder',
+      prompt: 'add tests',
+      files: [uploaded.file.id],
+      waitSeconds: 0,
+    }, { agent })
+    assert.equal(sent.dispatches[0].files.length, 1, 'the dispatch view carries the attached file')
+    assert.equal(received.length, 1)
+    assert.equal(received[0].files.length, 1, 'the payload carries the file')
+    assert.equal(received[0].files[0].name, 'source.ts')
+    assert.match(received[0].files[0].url, /\/api\/v1\/files\/f-/)
+
+    const produced = await (await fetch(`${base}/api/v1/files?name=source.test.ts&dispatchId=${sent.dispatches[0].id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'test("x", () => {})',
+    })).json()
+
+    await fetch(`${base}/api/v1/dispatches/${sent.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ answer: 'tests added', files: [produced.file.id] }),
+    })
+
+    const board = await (await fetch(`${base}/api/v1/progress`)).json()
+    const dispatch = board.dispatches.find(item => item.id === sent.dispatches[0].id)
+    assert.equal(dispatch.status, 'answered')
+    assert.equal(dispatch.files.length, 2, 'the sent file and the produced file are both attached')
+    assert.ok(dispatch.files.some(file => file.name === 'source.test.ts'))
+    assert.equal(produced.file.dispatchId, sent.dispatches[0].id, 'a produced file remembers its dispatch')
+
+    const bytes = await (await fetch(`${base}/api/v1/files/${produced.file.id}`)).text()
+    assert.equal(bytes, 'test("x", () => {})')
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
 test('a loopback bind serves localhost only and advertises nothing', async () => {
   prepareHome()
   const { apply } = await import('../index.js')

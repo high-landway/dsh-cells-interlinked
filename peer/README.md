@@ -84,6 +84,29 @@ node bridge.mjs \
 It registers itself with the hub, so it immediately shows up in the hub agent's
 `cells_peers` roster with the capabilities and description you gave it.
 
+### Working with files (`--workdir`)
+
+A dispatch may carry files, and a model that produces code needs to write files
+back. Point the bridge at a directory:
+
+```bash
+node bridge.mjs --hub http://192.168.1.5:45871 --name coder \
+  --workdir ./peer-work --exec "node my-code-agent.mjs"
+```
+
+Per dispatch it creates `<workdir>/inbox/<dispatchId>/` and
+`<workdir>/outbox/<dispatchId>/`, downloads the attached files into the inbox, and
+exposes both paths to the command:
+
+| Variable | Meaning |
+|---|---|
+| `CELLS_INBOX_DIR` | Directory holding the files the hub sent. |
+| `CELLS_OUTBOX_DIR` | Write produced files here; everything in it is uploaded and attached to the answer. |
+
+Uploads are capped by `--max-upload-bytes` (default 25 MiB, matching the hub's
+`maxFileBytes`). Produced files are attached to the result, so the hub agent sees
+them on the dispatch board and can pull them into its workspace.
+
 ### The command contract
 
 There is no protocol to learn: the prompt arrives in **`CELLS_PROMPT`**, the

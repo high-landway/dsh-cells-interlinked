@@ -88,6 +88,14 @@ Three rules follow from this shape:
 
 ## Files, progress, and the event stream
 
+Files move in three directions, always through the hub's content-addressed store:
+a peer uploads (or the hub agent shares from its workspace), the hub attaches
+file ids to a task or a dispatch, and either side downloads by id. A dispatch may
+carry files out (`cells_dispatch(files: [...])` → `files[]` in the payload) and
+the peer may return files with its result (upload with `dispatchId`, then list the
+ids in `{files: [...]}`). That is what makes "a model produces code" a real thing
+rather than a very long text answer.
+
 Files never travel inside a message. A peer POSTs bytes to `/api/v1/files`, the
 hub stores them content-addressed in its own directory, and every reference to
 the file afterwards is a small record `{ id, name, size, mediaType, sha256 }`:

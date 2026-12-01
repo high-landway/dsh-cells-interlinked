@@ -7,7 +7,10 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { DEFAULTS, createBridge } from '../peer/bridge.mjs'
 
@@ -31,15 +34,33 @@ async function waitUntil(predicate, timeoutMs = 8000) {
  * @returns {Promise<{ url: string, state: object, close: () => void }>} the hub.
  */
 async function startHub() {
-  const state = { registrations: [], progress: [], results: [], inbox: [] }
+  const state = { registrations: [], progress: [], results: [], inbox: [], uploads: [] }
   const server = createServer((request, response) => {
     let raw = ''
     request.on('data', chunk => {
       raw += chunk
     })
     request.on('end', () => {
-      const body = raw.length > 0 ? JSON.parse(raw) : {}
+      let body = {}
+      if (raw.length > 0) {
+        try {
+          body = JSON.parse(raw)
+        } catch {
+          body = {}
+        }
+      }
       const url = request.url ?? ''
+      if (url.startsWith('/api/v1/files') && request.method === 'GET') {
+        response.writeHead(200, { 'content-type': 'text/plain' })
+        response.end('hello from the hub')
+        return
+      }
+      if (url.startsWith('/api/v1/files') && request.method === 'POST') {
+        state.uploads.push({ url, body: raw })
+        response.writeHead(201, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ file: { id: `f-produced-${state.uploads.length}`, name: 'uploaded' } }))
+        return
+      }
       if (url === '/api/v1/peers') {
         state.registrations.push(body)
         response.writeHead(201, { 'content-type': 'application/json' })
@@ -162,7 +183,8 @@ test('the command hook answers a dispatch and reports back to the hub', async ()
   }
 })
 
-test('the module hook answers, and a failure is reported as failed', async () => {  const hub = await startHub()
+test('the module hook answers, and a failure is reported as failed', async () => {
+  const hub = await startHub()
   const bridge = await createBridge({
     ...DEFAULTS,
     name: 'module-peer',
@@ -197,6 +219,57 @@ test('the module hook answers, and a failure is reported as failed', async () =>
   } finally {
     await bridge.close()
     hub.close()
+  }
+})
+
+test('workdir mode carries files in and sends produced files back', async () => {
+  const hub = await startHub()
+  const workspace = mkdtempSync(join(tmpdir(), 'cells-bridge-workdir-'))
+  const bridge = await createBridge({
+    ...DEFAULTS,
+    name: 'coder-peer',
+    bind: '127.0.0.1',
+    port: 0,
+    hub: hub.url,
+    token: '',
+    exec: `"${process.execPath}" test/fixtures/workdir-agent.mjs`,
+    workdir: workspace,
+    registerIntervalMs: 0,
+    quiet: true,
+    progress: false,
+  })
+  try {
+    await bridge.ready
+    const payload = dispatchPayload(hub.url, { id: 'd-work', prompt: 'add tests' })
+    payload.files = [{
+      id: 'f-source',
+      name: 'source.ts',
+      size: 19,
+      mediaType: 'text/plain',
+      url: `${hub.url}/api/v1/files/f-source`,
+    }]
+    const accepted = await fetch(`http://127.0.0.1:${bridge.port}/dispatch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(accepted.status, 202)
+
+    assert.ok(await waitUntil(() => hub.state.results.length === 1), 'the bridge answered')
+    const result = hub.state.results[0].body
+    assert.equal(result.status, 'answered')
+    assert.equal(result.answer, 'handled 1 file(s)')
+    assert.equal(result.files.length, 2, 'both outbox files were uploaded and reported')
+
+    assert.equal(hub.state.uploads.length, 2, 'the bridge uploaded what the command produced')
+    const uploaded = hub.state.uploads.map(item => item.body).join('\n')
+    assert.match(uploaded, /prompt was: add tests/)
+    assert.match(uploaded, /received: source\.ts/)
+    assert.match(uploaded, /HELLO FROM THE HUB/, 'the inbox file was really downloaded')
+  } finally {
+    await bridge.close()
+    hub.close()
+    rmSync(workspace, { recursive: true, force: true })
   }
 })
 

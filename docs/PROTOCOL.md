@@ -301,7 +301,7 @@ cannot inflate its record.
 
 Binary transfer. Bytes travel over HTTP; MCP only hands out metadata and a URL.
 
-**`POST /api/v1/files?name=<display name>&note=<text>&taskId=<id>` → `201`**
+**`POST /api/v1/files?name=<display name>&note=<text>&taskId=<id>&dispatchId=<id>` → `201`**
 
 The request body **is** the file; `content-type` becomes its media type,
 `X-Cells-Peer` names the uploader. The body cap is `maxFileBytes`.
@@ -386,9 +386,25 @@ The hub POSTs to a registered peer's `callbackUrl`:
   "prompt": "what is the current outdoor temperature?",
   "replyUrl": "http://192.168.1.5:45871/api/v1/dispatches/d-5e8b1f0c22/result",
   "progressUrl": "http://192.168.1.5:45871/api/v1/dispatches/d-5e8b1f0c22/progress",
-  "mcpUrl": "http://192.168.1.5:45871/mcp"
+  "mcpUrl": "http://192.168.1.5:45871/mcp",
+  "files": [
+    { "id": "f-8c1d2a94ef", "name": "source.ts", "size": 19, "mediaType": "text/plain",
+      "url": "http://192.168.1.5:45871/api/v1/files/f-8c1d2a94ef" }
+  ]
 }
 ```
+
+`files` carries whatever the hub agent attached with `cells_dispatch(files: [...])`; the
+URLs are the same download route the hub serves, so a receiver only has to fetch
+them. A receiver that produces files uploads them with
+`POST /api/v1/files?dispatchId=<id>` and lists their ids in the result body:
+
+```json
+{ "status": "answered", "answer": "tests added", "files": ["f-…", "f-…"] }
+```
+
+Those files show up on the dispatch in the hub's progress board, and the hub agent
+can materialise them with `cells_files(action: "take")`.
 
 with header `X-Cells-Dispatch: <dispatchId>` and a timeout of
 `dispatchTimeoutMs` (default 15 s, clamped 1–60 s). When the hub's
