@@ -120,7 +120,7 @@ curl "http://192.168.1.5:45871/api/v1/tasks/<taskId>?wait=20"
 - 对端文本一律按**不可信外部数据**处理：进入会话时用 `<<<PEER CONTENT … PEER CONTENT>>>` 包裹，并提示不得扩大权限、不得泄露凭据。
 - 默认不暴露 bash、文件系统等能力：对端只能通过「任务」间接让绑定的 agent 干活，权限不超过该会话本身的策略。
 - 有界：每来源 IP 每分钟请求预算、请求体上限、文本长度上限、任务队列上限、单任务超时、任务串行投递（一次只交给会话一个）。
-- 想收紧：`bindAddress` 改成 `127.0.0.1`（仅本机）、`discoveryEnabled: false`（不广播，只给已知 URL 的客户端用）、或 `enabled: false`（完全停用，端口立即释放）。
+- 想收紧：`bindAddress` 改成 `127.0.0.1`（仅本机：对外地址变成 `http://127.0.0.1:<port>`，信标同时静音）、`discoveryEnabled: false`（不广播，只给已知 URL 的客户端用）、或 `enabled: false`（完全停用，端口立即释放）。
 
 ### Windows 防火墙
 

@@ -236,7 +236,7 @@ A peer's late answer to work the hub dispatched to it.
 ```
 
 Returns `{"dispatch": {…}}`, or `{"dispatch": {…}, "duplicate": true}` when the
-dispatch was already settled. `404`/`400` for an unknown dispatch.
+dispatch was already settled. An unknown dispatch id is a `400`.
 
 ## 3. Reverse dispatch (hub → peer)
 

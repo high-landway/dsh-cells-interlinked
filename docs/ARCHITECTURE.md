@@ -108,8 +108,10 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
 
 1. At most one live hub per process holds the ports; a reload supersedes
    instead of racing (`test/host.mjs`).
-2. A hub advertises itself only while its HTTP listener is ready; a beacon that
-   names an unbound port is never emitted (`lib/discovery.js`).
+2. A hub advertises itself only while its HTTP listener is ready **and** bound
+   to a network-facing address; a beacon that names an unreachable port is never
+   emitted, and a loopback bind reports `exposure: localhost` instead of LAN
+   URLs (`index.js` `lanFacing()`, asserted in `test/host.mjs`).
 3. Exactly one peer task is delivered at a time (`test/host.mjs`).
 4. Peer-originated text is always framed as untrusted before it reaches a
    session (`lib/hub.js`, asserted in `test/host.mjs`).

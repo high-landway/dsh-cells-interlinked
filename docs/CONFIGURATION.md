@@ -22,7 +22,7 @@ reload of this file.
 |---|---|---|---|
 | `enabled` | boolean | `true` | When `false`, nothing is started: no listener, no beacon, and no tools are registered. |
 | `displayName` | string | `DeepSeek Harness LAN hub` | Name shown to peers in the beacon, the descriptor, and status output. |
-| `bindAddress` | string | `0.0.0.0` | Interface the HTTP listener binds. `127.0.0.1` makes the hub local-only, which also silences the beacon (no LAN address to advertise). |
+| `bindAddress` | string | `0.0.0.0` | Interface the HTTP listener binds. A loopback value (`127.0.0.1`, `::1`, `localhost`) turns the hub local-only: the advertised endpoints become `http://127.0.0.1:<port>` and the beacon goes silent, because there is no network address to advertise. |
 | `httpPort` | number | `45871` | HTTP + MCP port. `0` asks the OS for a free port; the bound port is reported in the descriptor and used in every advertised URL. |
 | `discoveryPort` | number | `45872` | UDP discovery port (beacon target and probe listener). `0` behaves as above. |
 | `discoveryEnabled` | boolean | `true` | When `false` the UDP socket is not opened at all; peers must be given the URL directly. |

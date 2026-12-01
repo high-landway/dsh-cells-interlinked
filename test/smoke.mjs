@@ -27,7 +27,9 @@ function makeConfig() {
   return {
     enabled: true,
     displayName: 'smoke hub',
-    bindAddress: '127.0.0.1',
+    // The discovery probe below is only answered by a network-facing hub, so this
+    // suite binds the wildcard address and talks to it over loopback.
+    bindAddress: '0.0.0.0',
     httpPort: 0,
     discoveryPort: 0,
     discoveryEnabled: true,

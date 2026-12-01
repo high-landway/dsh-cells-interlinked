@@ -270,6 +270,25 @@ test('a new instance supersedes the previous one instead of losing the port', as
   }
 })
 
+test('a loopback bind serves localhost only and advertises nothing', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const { ctx, tools } = createFakeContext()
+  const dispose = apply(ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready, 'the listener is up')
+    const status = await tools.get('cells_status').execute({}, {})
+    assert.equal(status.endpoints.exposure, 'localhost')
+    assert.match(status.endpoints.http[0], /^http:\/\/127\.0\.0\.1:\d+$/)
+    assert.equal(status.discovery.started, true, 'the socket still listens so a local scanner is answered promptly')
+    assert.equal(status.discovery.ready, false, 'a local-only hub has no address to advertise')
+    assert.equal(status.discovery.beaconing, false)
+  } finally {
+    dispose()
+  }
+})
+
 test('apply() starts nothing when the stored config disables the hub', async () => {
   const { home } = prepareHome()
   writeFileSync(join(home, 'dsh-cells-interlinked', 'config.json'), JSON.stringify({ enabled: false }), 'utf8')

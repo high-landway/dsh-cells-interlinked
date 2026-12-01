@@ -95,21 +95,36 @@ export function apply(ctx, rowConfig) {
   let httpApi
   let discoverySvc
 
+  /**
+   * Whether the listener is reachable from the network. A loopback bind is a
+   * local-only hub: it must not advertise LAN addresses, because peers would be
+   * sent to a port that refuses them.
+   * @returns {boolean} true for a wildcard or non-loopback bind address.
+   */
+  function lanFacing() {
+    const address = config.bindAddress
+    if (address === '0.0.0.0' || address === '::' || address === '') return true
+    return !/^(127\.|::1$|localhost$|\[::1\])/i.test(address)
+  }
+
   /** @returns {object} the endpoint block peers receive. */
   function endpoints() {
     // Report the port the listener actually bound, so a configured port of 0 (or
     // a listener that failed) never produces a URL nobody can reach.
     const bound = httpApi?.snapshot?.().port
     const port = typeof bound === 'number' && bound > 0 ? bound : config.httpPort
-    const addresses = lanAddresses().map(entry => `http://${entry.address}:${port}`)
+    const addresses = lanFacing()
+      ? lanAddresses().map(entry => `http://${entry.address}:${port}`)
+      : [`http://127.0.0.1:${port}`]
     const primary = addresses[0] ?? `http://127.0.0.1:${port}`
     return {
-      http: addresses.length > 0 ? addresses : [primary],
+      http: addresses,
       primary,
       wellKnown: `${primary}/.well-known/dsh-cells-interlinked`,
       mcp: `${primary}/mcp`,
       api: `${primary}/api/v1`,
       discoveryPort: config.discoveryPort,
+      exposure: lanFacing() ? 'lan' : 'localhost',
     }
   }
 
@@ -123,7 +138,8 @@ export function apply(ctx, rowConfig) {
       httpPort: typeof snapshot?.port === 'number' && snapshot.port > 0 ? snapshot.port : config.httpPort,
       discoveryPort: config.discoveryPort,
       startedAt: store.startedAt,
-      httpReady: snapshot?.started === true,
+      // A local-only hub advertises nothing: there is no address to reach it on.
+      httpReady: snapshot?.started === true && lanFacing(),
       tools: mcp.descriptor().map(tool => tool.name),
     }
   }
