@@ -28,6 +28,7 @@
 | 提交任务给主 agent | `cells_task_submit` | `POST /api/v1/tasks` |
 | 取任务结果（可长轮询，含进度与附件） | `cells_task_result` | `GET /api/v1/tasks/{id}?wait=20` |
 | 看全局进度看板 | `cells_progress` | `GET /api/v1/progress` |
+| 看有哪些对端、各自能干什么、战绩如何 | `cells_peers` | `GET /api/v1/peers` |
 | 收成果 | `cells_file_list`、`cells_file_get` | `GET /api/v1/results`、`GET /api/v1/files/{id}` |
 | 传文件 | `cells_file_upload`（≤1 MiB 内联） | `POST /api/v1/files`（原始字节，≤25 MiB） |
 | 登记回调地址（接收反向派发） | `cells_peer_register` | `POST /api/v1/peers` |
@@ -42,7 +43,8 @@
 | 上报任务进度，让等待的对端与看板跟上 | `cells_task_progress` |
 | 回复任务，答复回传给等待中的对端并解除队列 | `cells_task_reply` |
 | 列出 / 分享工作区文件 / 收回对端上传的文件 | `cells_files` |
-| 把任务反向派发给已登记回调地址的对端（可一次调用内等到答复） | `cells_dispatch` |
+| 看对端名单：自报能力 + 实测战绩（在跑几条、成功/失败、平均耗时） | `cells_peers` |
+| 把任务派给一个 / 一组 / 所有空闲对端（每人最多一条，可一次等到答复） | `cells_dispatch` |
 
 ## 安装
 

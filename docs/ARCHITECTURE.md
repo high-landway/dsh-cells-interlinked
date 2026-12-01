@@ -122,6 +122,32 @@ number they saw; callers that fell behind the ring get a `reset` event and
 re-read the views. MCP peers use the same numbers through the long-poll routes
 instead.
 
+## Choosing who gets the work
+
+A dispatch is only as good as what the hub knows about its peers, so a peer
+record has two halves: what the peer **declares** (name, callback URL,
+capability labels, a short description) and what the hub **measured**
+(`store.peerStats`: dispatches taken, answered, failed, still running, average
+answer latency, last answer time). Declared data is the peer's own claim;
+measured data comes from the hub's dispatch records, so it cannot be inflated.
+`available` combines both with the concurrency rule — it is enforced state, not a
+guess about whether the peer process is awake.
+
+Selection lives in one function, `selectTargets` in `lib/dispatch.js`:
+
+```
+target = "all"   → every peer with a callback URL, filtered by `capabilities`
+target = "idle"  → the same, minus peers at the concurrency limit
+target = <name>  → exactly that peer
+targets = [...]  → exactly those peers (naming one is already a decision)
+         then    → peers at maxOpenDispatchesPerPeer are skipped and reported
+```
+
+Selected peers are dispatched in parallel, one task each; skipped peers come
+back in the result with the reason, so the agent can decide what to do next
+rather than discover a silent drop. If nothing can be selected the call fails
+with the reasons attached.
+
 ## Reverse dispatch: one call can wait
 
 `cells_dispatch` posts to each peer's callback, then — when `waitSeconds` is
@@ -177,6 +203,9 @@ repository's `docs/INVARIANTS.md` history at the workspace level.
 8. A dispatch answer reaches the hub exactly once: as the result of the waiting
    tool call, or as one wake-up when nobody waited — never both
    (`lib/collab.js`, asserted in `test/host.mjs`).
+9. A peer never holds more than `maxOpenDispatchesPerPeer` dispatches: selection
+   skips and reports a busy peer instead of queueing a second task, and the
+   peers view's `available` flag is that same count (`test/host.mjs`).
 
 ## Where to extend
 

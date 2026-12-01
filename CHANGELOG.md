@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] — 2026-12-01
+
+Know who can take the work, and give each peer exactly one task.
+
+### Added
+
+- **A peer roster with both halves of the truth.** `cells_peers` (agent and MCP)
+  and `GET /api/v1/peers` now return each peer's *declared* capabilities and
+  description together with what the hub *measured*: dispatches taken, answered,
+  failed, still running, average answer latency, and last answer time. The
+  measured half comes from the hub's own dispatch records, so a peer cannot
+  inflate it.
+- **`available` and `maxOpenDispatchesPerPeer`.** A peer is available when it has
+  a callback URL and fewer than the limit (default 1, configurable 1–10)
+  dispatches running.
+- **Selection modes on `cells_dispatch`.** `target` accepts a peer, `all`, or
+  `idle`; `targets` takes an explicit list; `capabilities` narrows `all`/`idle`
+  to peers declaring a matching label. Selected peers are dispatched in parallel,
+  one task each.
+- **Refusals are reported, not swallowed.** A busy peer appears in the result's
+  `skipped` list with the reason; if nobody can be selected the call fails with
+  those reasons attached.
+
+### Changed
+
+- `cells_status` now lists peers with their availability instead of a bare
+  `[callback]` marker.
+
 ## [1.2.0] — 2026-12-01
 
 Collaboration that completes on its own instead of waiting for the next prompt.

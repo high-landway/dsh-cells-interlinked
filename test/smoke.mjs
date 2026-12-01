@@ -90,6 +90,7 @@ function makeConfig() {
     maxInlineBytes: 4096,
     maxEventStreams: 4,
     maxEventsBuffered: 200,
+    maxOpenDispatchesPerPeer: 1,
   }
 }
 
@@ -245,12 +246,15 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
     const registered = await fetch(`${base}/api/v1/peers`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Peer A', callbackUrl: 'http://127.0.0.1:9/dispatch', capabilities: ['summarize'] }),
+      body: JSON.stringify({ name: 'Peer A', callbackUrl: 'http://127.0.0.1:9/dispatch', capabilities: ['summarize'], description: 'a smoke-test peer' }),
     })
     assert.equal(registered.status, 201)
     const peerBody = await registered.json()
     assert.equal(peerBody.peer.name, 'Peer A')
     assert.equal(peerBody.peer.callbackUrl, 'http://127.0.0.1:9/dispatch')
+    assert.equal(peerBody.peer.description, 'a smoke-test peer')
+    assert.equal(peerBody.peer.available, true)
+    assert.equal(peerBody.peer.stats.dispatches, 0)
 
     const badCallback = await fetch(`${base}/api/v1/peers`, {
       method: 'POST',
@@ -261,6 +265,9 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
 
     const peerList = await (await fetch(`${base}/api/v1/peers`)).json()
     assert.equal(peerList.peers.length, 1)
+    assert.equal(peerList.peers[0].available, true)
+    assert.deepEqual(peerList.peers[0].capabilities, ['summarize'])
+    assert.equal(peerList.maxOpenDispatchesPerPeer, 1)
 
     // --- files ---
     const uploadResponse = await fetch(`${base}/api/v1/files?name=note.txt`, {
@@ -334,8 +341,8 @@ test('hub serves REST, MCP, long-poll tasks, peers, dispatch results, and discov
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
     })).json()
-    assert.equal(listed.result.tools.length, 10)
-    for (const name of ['cells_task_submit', 'cells_progress', 'cells_file_list', 'cells_file_get', 'cells_file_upload']) {
+    assert.equal(listed.result.tools.length, 11)
+    for (const name of ['cells_task_submit', 'cells_progress', 'cells_file_list', 'cells_file_get', 'cells_file_upload', 'cells_peers']) {
       assert.ok(listed.result.tools.some(tool => tool.name === name), `${name} is served`)
     }
 

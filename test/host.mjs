@@ -91,6 +91,30 @@ function createFakeAgent(id, cwd) {
 }
 
 /**
+ * Start a tiny peer endpoint that records the dispatches it receives.
+ * @param {(body: object, index: number) => { status: number, body: string }} respond - reply policy.
+ * @returns {Promise<{ port: number, received: object[], close: () => void }>} the fixture.
+ */
+async function startPeer(respond) {
+  const received = []
+  const server = createServer((request, response) => {
+    let raw = ''
+    request.on('data', chunk => {
+      raw += chunk
+    })
+    request.on('end', () => {
+      const body = JSON.parse(raw)
+      received.push(body)
+      const reply = respond(body, received.length - 1)
+      response.writeHead(reply.status, { 'content-type': 'application/json' })
+      response.end(reply.body)
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  return { port: server.address().port, received, close: () => server.close() }
+}
+
+/**
  * Point the plugin at a throwaway DSH home with test settings.
  * @returns {{ home: string, configPath: string }} the prepared home.
  */
@@ -130,6 +154,7 @@ test('apply() registers tools, binds a session, and round-trips a peer task', as
       'cells_board',
       'cells_dispatch',
       'cells_files',
+      'cells_peers',
       'cells_status',
       'cells_task_progress',
       'cells_task_reply',
@@ -399,6 +424,125 @@ test('a dispatch waits for a late answer, and only an unattended answer wakes th
     assert.match(followups[0], /untrusted peer data/)
   } finally {
     peerServer.close()
+    dispose()
+  }
+})
+
+test('the peer roster reports declared capabilities and the hub measured record', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-peers-1')
+  fixture.register(agent)
+  const peer = await startPeer(() => ({ status: 200, body: JSON.stringify({ answer: 'done' }) }))
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'summarizer',
+        callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`,
+        capabilities: ['summarize'],
+        description: 'summarizes long logs',
+      }),
+    })
+
+    const before = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(before.peers.length, 1)
+    assert.deepEqual(before.peers[0].capabilities, ['summarize'])
+    assert.equal(before.peers[0].description, 'summarizes long logs')
+    assert.equal(before.peers[0].available, true)
+    assert.equal(before.peers[0].stats.dispatches, 0)
+
+    const outcome = await fixture.tools.get('cells_dispatch').execute({ target: 'summarizer', prompt: 'summarize this', waitSeconds: 0 }, { agent })
+    assert.equal(outcome.dispatches[0].status, 'answered')
+
+    const after = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.equal(after.peers[0].stats.dispatches, 1)
+    assert.equal(after.peers[0].stats.answered, 1)
+    assert.equal(after.peers[0].stats.open, 0)
+    assert.equal(typeof after.peers[0].stats.avgLatencyMs, 'number')
+    assert.equal(typeof after.peers[0].stats.lastAnswerAt, 'number')
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
+test('dispatch skips busy peers, keeps one task each, and filters by capability', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-busy-1')
+  fixture.register(agent)
+  const accept = () => ({ status: 202, body: '' })
+  const alpha = await startPeer(accept)
+  const beta = await startPeer(accept)
+  const gamma = await startPeer(accept)
+  const dispose = apply(fixture.ctx, {})
+  try {
+    const ready = await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true)
+    assert.ok(ready)
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    const roster = [['alpha', alpha, ['text']], ['beta', beta, ['text']], ['gamma', gamma, ['translate']]]
+    for (const [name, peer, capabilities] of roster) {
+      await fetch(`${base}/api/v1/peers`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`, capabilities }),
+      })
+    }
+
+    const first = await fixture.tools.get('cells_dispatch').execute({ target: 'all', prompt: 'job one', waitSeconds: 0 }, { agent })
+    assert.equal(first.dispatches.length, 3, 'every idle peer receives one task')
+
+    const busy = await fixture.tools.get('cells_peers').execute({}, {})
+    assert.ok(busy.peers.every(peer => peer.available === false), 'all three are now busy')
+    assert.ok(busy.peers.every(peer => peer.stats.open === 1))
+
+    await assert.rejects(
+      fixture.tools.get('cells_dispatch').execute({ target: 'all', prompt: 'job two', waitSeconds: 0 }, { agent }),
+      /no peer can take a dispatch right now/,
+      'a second fan-out with everyone busy is refused instead of queued',
+    )
+
+    const answer = async peerName => {
+      const dispatch = first.dispatches.find(item => item.peerName === peerName)
+      const response = await fetch(`${base}/api/v1/dispatches/${dispatch.id}/result`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answer: `${peerName} done` }),
+      })
+      assert.equal(response.status, 200)
+    }
+    await answer('alpha')
+    const second = await fixture.tools.get('cells_dispatch').execute({ target: 'all', prompt: 'job three', waitSeconds: 0 }, { agent })
+    assert.equal(second.dispatches.length, 1, 'only the freed peer takes the next task')
+    assert.equal(second.dispatches[0].peerName, 'alpha')
+    assert.equal(second.skipped.length, 2)
+
+    await answer('gamma')
+    const filtered = await fixture.tools.get('cells_dispatch').execute({ target: 'all', capabilities: ['translate'], prompt: 'translate this', waitSeconds: 0 }, { agent })
+    assert.equal(filtered.dispatches.length, 1)
+    assert.equal(filtered.dispatches[0].peerName, 'gamma', 'the capability filter reaches the translator')
+
+    await assert.rejects(
+      fixture.tools.get('cells_dispatch').execute({ targets: ['beta'], prompt: 'job four', waitSeconds: 0 }, { agent }),
+      /no peer can take a dispatch right now/,
+      'an explicitly named busy peer is reported, not queued',
+    )
+  } finally {
+    alpha.close()
+    beta.close()
+    gamma.close()
     dispose()
   }
 })
