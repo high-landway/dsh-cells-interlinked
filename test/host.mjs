@@ -628,6 +628,8 @@ test('a dispatch carries files out and brings produced files back', async () => 
       headers: { 'content-type': 'text/plain' },
       body: 'export const x = 1',
     })).json()
+    const withFile = await fixture.tools.get('cells_status').execute({}, {})
+    assert.equal(withFile.counts.files.count, 1, 'status reports the stored files instead of always zero')
 
     const sent = await fixture.tools.get('cells_dispatch').execute({
       target: 'coder',
