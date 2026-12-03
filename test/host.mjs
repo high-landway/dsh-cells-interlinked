@@ -948,6 +948,54 @@ test('a peer that answers inline with 200 needs no second round trip', async () 
   }
 })
 
+test('the hub serves a readable overview page and never writes an empty board entry', async () => {
+  prepareHome()
+  const { apply } = await import('../index.js')
+  const fixture = createFakeContext()
+  const { agent } = createFakeAgent('session-view-1')
+  fixture.register(agent)
+  const peer = await startPeer(() => ({ status: 202, body: '' }))
+  const dispose = apply(fixture.ctx, {})
+  try {
+    assert.ok(await waitUntil(async () => (await fixture.tools.get('cells_status').execute({}, {})).server.started === true))
+    const report = await fixture.tools.get('cells_status').execute({}, {})
+    const base = `http://127.0.0.1:${report.server.port}`
+    assert.match(report.endpoints.view, /\/view$/, 'status advertises the page')
+    await fixture.tools.get('cells_bind').execute({ action: 'bind' }, { agent })
+    await fetch(`${base}/api/v1/peers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'watcher', callbackUrl: `http://127.0.0.1:${peer.port}/dispatch`, capabilities: ['watch'] }),
+    })
+
+    // A notification with no text in its acknowledgement must not dirty the board.
+    const sent = await fixture.tools.get('cells_notify').execute({ target: 'watcher', text: 'heads up', waitSeconds: 0 }, { agent })
+    await fetch(`${base}/api/v1/dispatches/${sent.dispatches[0].id}/result`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'noted' }),
+    })
+    const board = await (await fetch(`${base}/api/v1/board?limit=50`)).json()
+    assert.ok(board.messages.length > 0, 'the dispatch notice is still recorded')
+    for (const message of board.messages) {
+      assert.equal(typeof message.text, 'string')
+      assert.ok(message.text.length > 0, 'an empty board entry was written')
+    }
+
+    const page = await fetch(`${base}/view`)
+    assert.equal(page.status, 200)
+    assert.match(page.headers.get('content-type') ?? '', /text\/html/)
+    const html = await page.text()
+    assert.match(html, /<title>/)
+    assert.match(html, /\/api\/v1\/board/, 'the page reads the same public routes a script would')
+    assert.match(html, /\/api\/v1\/progress/)
+    assert.match(html, /read-only/)
+  } finally {
+    peer.close()
+    dispose()
+  }
+})
+
 test('a loopback bind serves localhost only and advertises nothing', async () => {
   prepareHome()
   const { apply } = await import('../index.js')

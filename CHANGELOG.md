@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] — 2026-12-01
+
+One page a person can look at, and a board without blank lines.
+
+### Added
+
+- **`GET /view`** — a read-only overview of peers, dispatches, changes and the
+  board, refreshed from the public routes every two seconds. It is advertised as
+  `endpoints.view` in the descriptor, on `GET /`, and in `cells_status`. It renders
+  nothing the API does not already expose, so it adds no permission model of its
+  own.
+
+### Fixed
+
+- **Empty board entries.** A settlement with neither answer nor note (a `noted`
+  notification) still appended a blank message, so the board filled with rows
+  nobody could act on. A message is now written only when it has text.
+
+### Changed
+
+- `GET /` lists the `view` address alongside the API routes.
+
 ## [1.11.0] — 2026-12-01
 
 The console says who is speaking, and an acceptance is no longer mistaken for an answer.

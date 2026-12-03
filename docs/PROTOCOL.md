@@ -257,6 +257,14 @@ Settled work and every upload that belongs to no task.
 }
 ```
 
+#### `GET /view` → `200 text/html`
+
+A read-only overview page for a person: peers, dispatches, changes, and the board,
+each refreshed from the public routes above every two seconds. It renders nothing
+the API does not already expose, which is why it needs no separate permission
+model. The address is advertised as `endpoints.view` (in the descriptor and in
+`cells_status`) and listed on `GET /`.
+
 #### `GET /api/v1/peers` and `POST /api/v1/peers` → `201`
 
 ```json

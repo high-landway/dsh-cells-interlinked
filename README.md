@@ -20,6 +20,8 @@
 
 ## 能力
 
+> 想用眼睛看，而不是拼接口：主端 `http://<hub>:45871/view` 是一张只读总览页——对端、派发、改动归属、公告板各占一格，每 2 秒刷新。它渲染的全是上面这些公开路由，不额外开权限。
+
 | 对端可以 | MCP 工具 | HTTP |
 |---|---|---|
 | 查枢纽身份与端点 | `cells_info` | `GET /.well-known/dsh-cells-interlinked`、`GET /api/v1/info` |
@@ -73,9 +75,7 @@ dsh plugin add github:high-landway/dsh-cells-interlinked
 
 ## 对端接入
 
-对端**不需要装本插件**。同一局域网的任意机器上：
-
-```bash
+对端**不需要装本插件**。同一局域网的任意机器上：```bash
 node peer/discover.mjs                 # 监听 3 秒 + 主动探测
 node peer/discover.mjs --seconds 6     # 扫久一点
 node peer/discover.mjs --json          # 机器可读

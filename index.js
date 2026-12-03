@@ -171,6 +171,7 @@ export function apply(ctx, rowConfig) {
       wellKnown: `${primary}/.well-known/dsh-cells-interlinked`,
       mcp: `${primary}/mcp`,
       api: `${primary}/api/v1`,
+      view: `${primary}/view`,
       discoveryPort: config.discoveryPort,
       exposure: lanFacing() ? 'lan' : 'localhost',
     }
